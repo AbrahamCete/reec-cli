@@ -50,6 +50,10 @@ type UpstreamError struct {
 	RetryAfter string
 	Blocked    bool
 	Message    string
+
+	// notFoundPath is the path that answered HTTP 404. Only the study bootstrap may turn it
+	// into a NotFoundError; anywhere else a 404 means the endpoint itself is gone.
+	notFoundPath string
 }
 
 func (e *UpstreamError) Error() string { return e.Message }
@@ -97,23 +101,35 @@ type Trial struct {
 	URL                        string `json:"url"`
 }
 
-// SearchResult is a locally paginated ARISE search response.
-type SearchResult struct {
-	Query                 string   `json:"query"`
-	TotalResults          int      `json:"total_results"`
-	Returned              int      `json:"returned"`
-	Limit                 int      `json:"limit"`
-	Offset                int      `json:"offset"`
-	HasMore               bool     `json:"has_more"`
-	ProcessingTimeSeconds *float64 `json:"processing_time_seconds,omitempty"`
-	Trials                []Trial  `json:"trials"`
-	Source                Source   `json:"source"`
-	RetrievedAt           string   `json:"retrieved_at"`
-	LoopbackOverride      bool     `json:"loopback_override"`
-	Warnings              []string `json:"warnings,omitempty"`
+// QueryRepair is the spelling repair ARISE reports when query correction is enabled.
+type QueryRepair struct {
+	Original string `json:"original"`
+	Repaired string `json:"repaired"`
 }
 
-// StudyDates holds nullable REec milestone dates as RFC3339 UTC strings.
+// SearchResult is a locally paginated ARISE search response. Query is always the text the
+// caller asked for; ExecutedQuery is the text ARISE reports having searched.
+type SearchResult struct {
+	Query                 string       `json:"query"`
+	CorrectQuery          bool         `json:"correct_query"`
+	QueryCorrected        bool         `json:"query_corrected"`
+	ExecutedQuery         string       `json:"executed_query,omitempty"`
+	QueryRepair           *QueryRepair `json:"query_repair,omitempty"`
+	TotalResults          int          `json:"total_results"`
+	Returned              int          `json:"returned"`
+	Limit                 int          `json:"limit"`
+	Offset                int          `json:"offset"`
+	HasMore               bool         `json:"has_more"`
+	ProcessingTimeSeconds *float64     `json:"processing_time_seconds,omitempty"`
+	Trials                []Trial      `json:"trials"`
+	Source                Source       `json:"source"`
+	RetrievedAt           string       `json:"retrieved_at"`
+	LoopbackOverride      bool         `json:"loopback_override"`
+	Warnings              []string     `json:"warnings,omitempty"`
+}
+
+// StudyDates holds nullable REec milestones as Europe/Madrid calendar dates (YYYY-MM-DD).
+// UpdatedAt is an instant, in RFC3339 with the Europe/Madrid offset.
 type StudyDates struct {
 	AuthorizedAt               *string `json:"authorized_at,omitempty"`
 	StartAt                    *string `json:"start_at,omitempty"`
@@ -211,24 +227,36 @@ type StudySponsor struct {
 	SponsorTypeCode *int64  `json:"sponsor_type_code,omitempty"`
 }
 
-// StudyDrug mirrors one row of /reec/detalle/getDetailMedicamentosIdEstudio.
+// StudyDrug mirrors one row of /reec/detalle/getDetailMedicamentosIdEstudio. Experimental is
+// nil when the role is missing or unknown. Route and Form are the free text of CTIS records;
+// FormSpanish and FormEnglish are the dictionary values of older ones.
 type StudyDrug struct {
 	StudyID             *int64   `json:"study_id,omitempty"`
 	RoleCode            *int64   `json:"role_code,omitempty"`
-	Experimental        bool     `json:"experimental"`
+	Experimental        *bool    `json:"experimental"`
 	Name                string   `json:"name,omitempty"`
 	NameAlt             string   `json:"name_alt,omitempty"`
 	Code                *string  `json:"code,omitempty"`
 	AuthorizationNumber *string  `json:"authorization_number,omitempty"`
 	ActiveSubstances    []string `json:"active_substances,omitempty"`
 	Orphan              *bool    `json:"orphan,omitempty"`
+	Route               *string  `json:"route,omitempty"`
+	Form                *string  `json:"form,omitempty"`
 	FormSpanish         *string  `json:"form_es,omitempty"`
 	FormEnglish         *string  `json:"form_en,omitempty"`
 	InterventionID      *int64   `json:"intervention_id,omitempty"`
 	FormCodeID          *int64   `json:"form_code_id,omitempty"`
 }
 
-// StudySite mirrors one row of /reec/detalle/getDetailCentroByIdEstudio.
+// Site states reported by REec. An inactive site is authorized but has not started recruiting.
+const (
+	SiteInactive = "inactive"
+	SiteActive   = "active"
+	SiteClosed   = "closed"
+)
+
+// StudySite mirrors one row of /reec/detalle/getDetailCentroByIdEstudio. Status is the site
+// state; Listed is only the upstream "not deleted" marker.
 type StudySite struct {
 	StudyID               *int64  `json:"study_id,omitempty"`
 	SiteID                *int64  `json:"site_id,omitempty"`
@@ -242,7 +270,8 @@ type StudySite struct {
 	Department            string  `json:"department,omitempty"`
 	PrincipalInvestigator string  `json:"principal_investigator,omitempty"`
 	StatusCode            *int64  `json:"status_code,omitempty"`
-	Active                *bool   `json:"active,omitempty"`
+	Status                string  `json:"status"`
+	Listed                *bool   `json:"listed,omitempty"`
 	ActivatedAt           *string `json:"activated_at,omitempty"`
 	ClosedAt              *string `json:"closed_at,omitempty"`
 	DeletedAt             *string `json:"deleted_at,omitempty"`
@@ -288,20 +317,35 @@ type FilterEntry struct {
 	Code string `json:"code,omitempty"`
 }
 
-// FilterCounts reports catalog cardinalities without rescanning.
-type FilterCounts struct {
-	CCAA             int `json:"ccaa"`
-	TherapeuticAreas int `json:"areas_terapeuticas"`
-	ATCCodes         int `json:"codigos_atc"`
-	Hospitals        int `json:"hospitales"`
+// Filter catalog names, equal to their JSON keys in FiltersResult.
+const (
+	CatalogCCAA             = "ccaa"
+	CatalogTherapeuticAreas = "areas_terapeuticas"
+	CatalogATCCodes         = "codigos_atc"
+	CatalogHospitals        = "hospitales"
+)
+
+// FilterCatalogs lists the accepted catalog names.
+func FilterCatalogs() []string {
+	return []string{CatalogCCAA, CatalogTherapeuticAreas, CatalogATCCodes, CatalogHospitals}
 }
 
-// FiltersResult holds the official REec filter catalogs.
+// FilterCounts reports catalog cardinalities. A catalog that was not requested is nil, not zero.
+type FilterCounts struct {
+	CCAA             *int `json:"ccaa,omitempty"`
+	TherapeuticAreas *int `json:"areas_terapeuticas,omitempty"`
+	ATCCodes         *int `json:"codigos_atc,omitempty"`
+	Hospitals        *int `json:"hospitales,omitempty"`
+}
+
+// FiltersResult holds the official REec filter catalogs. A catalog that was not requested is
+// nil and omitted from JSON; an empty one is an empty array.
 type FiltersResult struct {
-	CCAA             []FilterEntry `json:"ccaa"`
-	TherapeuticAreas []FilterEntry `json:"areas_terapeuticas"`
-	ATCCodes         []FilterEntry `json:"codigos_atc"`
-	Hospitals        []FilterEntry `json:"hospitales"`
+	Catalog          string        `json:"catalog,omitempty"`
+	CCAA             []FilterEntry `json:"ccaa,omitzero"`
+	TherapeuticAreas []FilterEntry `json:"areas_terapeuticas,omitzero"`
+	ATCCodes         []FilterEntry `json:"codigos_atc,omitzero"`
+	Hospitals        []FilterEntry `json:"hospitales,omitzero"`
 	Counts           FilterCounts  `json:"counts"`
 	Source           Source        `json:"source"`
 	RetrievedAt      string        `json:"retrieved_at"`
@@ -324,37 +368,45 @@ func HasControlChars(s string) bool {
 	return false
 }
 
-// StripControlAndBiDi removes ASCII/C1 controls, BiDi formatting runes, and Unicode line separators.
-func StripControlAndBiDi(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) ||
-			r == 0x061c || r == 0x200e || r == 0x200f ||
-			(r >= 0x202a && r <= 0x202e) ||
-			(r >= 0x2066 && r <= 0x2069) ||
-			r == 0x2028 || r == 0x2029 {
-			continue
+// normalizeDiagnostic removes every rune that could split a secret pattern (controls, BiDi and
+// zero-width formatting), and turns whitespace controls into spaces so words are not joined.
+func normalizeDiagnostic(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case unicode.IsSpace(r):
+			return ' '
+		case unicode.IsControl(r), unicode.Is(unicode.Cf, r):
+			return -1
 		}
-		b.WriteRune(r)
-	}
-	return b.String()
+		return r
+	}, s)
 }
 
-var (
-	reURL          = regexp.MustCompile(`(?i)\bhttps?://[^\s"'<>]+`)
-	reAuth         = regexp.MustCompile(`(?i)\bauthorization\s*[:=]\s*[^\r\n,;]+`)
-	reBareBearer   = regexp.MustCompile(`(?i)\bbearer\s+[^\s,;]+`)
-	reBearer       = regexp.MustCompile(`(?i)\b(bearer|token|apikey|api_key|password|secret)\s*[:=]\s*[^\s,;]+`)
-	reSetCookie    = regexp.MustCompile(`(?i)\bset-cookie\s*[:=]\s*[^\r\n]+`)
-	reCookieHeader = regexp.MustCompile(`(?i)\bcookie\s*[:=]\s*[^\r\n]+`)
-	reJSESSIONID   = regexp.MustCompile(`(?i)\bjsessionid\s*[=:]\s*[^\s;,"']+`)
+// The patterns have no leading word boundary: text glued to a keyword must not disable them.
+// ws also accepts the literal \t, \n, \r, \v, and \f that %q writes in library errors.
+const (
+	ws       = `(?:\s|\\[tnrvf])`
+	assign   = `["']?` + ws + `*[:=]` + ws + `*["']?`
+	valueEnd = `[^\s,;"']+`
 )
 
-// RedactSensitive strips control/BiDi runes first so injected formatting cannot split patterns,
-// then redacts URLs, cookies, JSESSIONID, and credential-like tokens from diagnostic messages.
+var (
+	// Escaped control and invisible runes, as written by %q.
+	reEscapedInvisible = regexp.MustCompile(`(?i)\\x(?:[01][0-9a-f]|7f)|\\u(?:00[01][0-9a-f]|00[89][0-9a-f]|00ad|061c|180e|200[b-f]|202[a-e]|206[0-9a-f]|feff)`)
+
+	reURL          = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
+	reAuth         = regexp.MustCompile(`(?i)authorization` + assign + `[^\r\n,;]+`)
+	reBareBearer   = regexp.MustCompile(`(?i)bearer` + ws + `+` + valueEnd)
+	reBearer       = regexp.MustCompile(`(?i)(bearer|token|apikey|api_key|password|secret)` + assign + valueEnd)
+	reSetCookie    = regexp.MustCompile(`(?i)set-cookie` + assign + `[^\r\n]+`)
+	reCookieHeader = regexp.MustCompile(`(?i)cookie` + assign + `[^\r\n]+`)
+	reJSESSIONID   = regexp.MustCompile(`(?i)jsessionid` + assign + valueEnd)
+)
+
+// RedactSensitive first removes injected formatting so it cannot split patterns, then redacts
+// URLs, cookies, JSESSIONID, and credential-like tokens from diagnostic messages.
 func RedactSensitive(s string) string {
-	clean := StripControlAndBiDi(s)
+	clean := reEscapedInvisible.ReplaceAllString(normalizeDiagnostic(s), "")
 	clean = reSetCookie.ReplaceAllString(clean, "Set-Cookie=[redacted]")
 	clean = reCookieHeader.ReplaceAllString(clean, "Cookie=[redacted]")
 	clean = reAuth.ReplaceAllString(clean, "Authorization=[redacted]")
@@ -506,6 +558,34 @@ func DecodeResponseText(raw []byte) string {
 		return string(raw)
 	}
 	return DecodeISO88591(raw)
+}
+
+// isMixedEncoding reports whether raw contains both valid multi-byte UTF-8 sequences and
+// invalid bytes. Such a body is damaged UTF-8: reading it as ISO-8859-1 would turn every
+// accented letter into two wrong ones.
+func isMixedEncoding(raw []byte) bool {
+	multibyte, invalid := false, false
+	for len(raw) > 0 {
+		r, size := utf8.DecodeRune(raw)
+		if r == utf8.RuneError && size == 1 {
+			invalid = true
+		} else if size > 1 {
+			multibyte = true
+		}
+		if multibyte && invalid {
+			return true
+		}
+		raw = raw[size:]
+	}
+	return false
+}
+
+// encodingWarnings reports when the ISO-8859-1 fallback was needed for a response.
+func encodingWarnings(label string, raw []byte) []string {
+	if utf8.Valid(raw) {
+		return nil
+	}
+	return []string{label + " response was not valid UTF-8 and was decoded as ISO-8859-1; accented text may be wrong"}
 }
 
 // ValidateLimitOffset validates local pagination arguments.

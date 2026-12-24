@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 const defaultStudyEUCT = "2023-508832-68-00"
@@ -124,10 +123,6 @@ func (m *studyMockServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func expectedRFCTime(ms int64) string {
-	return time.UnixMilli(ms).UTC().Format(time.RFC3339)
-}
-
 func TestGetStudyFullNormalization(t *testing.T) {
 	m, srv := newStudyMockServer(t)
 	defer srv.Close()
@@ -192,49 +187,49 @@ func TestGetStudyFullNormalization(t *testing.T) {
 	}
 
 	d := ident.Dates
-	if d.AuthorizedAt == nil || *d.AuthorizedAt != expectedRFCTime(1655935200000) {
+	if d.AuthorizedAt == nil || *d.AuthorizedAt != "2022-06-23" {
 		t.Fatalf("authorized_at = %v", d.AuthorizedAt)
 	}
-	if d.StartAt == nil || *d.StartAt != expectedRFCTime(1665439200000) {
+	if d.StartAt == nil || *d.StartAt != "2022-10-11" {
 		t.Fatalf("start_at = %v", d.StartAt)
 	}
-	if d.FirstPatientAt == nil || *d.FirstPatientAt != expectedRFCTime(1666908000000) {
+	if d.FirstPatientAt == nil || *d.FirstPatientAt != "2022-10-28" {
 		t.Fatalf("first_patient_at = %v", d.FirstPatientAt)
 	}
-	if d.RecruitmentEndAt == nil || *d.RecruitmentEndAt != expectedRFCTime(1671750000000) {
+	if d.RecruitmentEndAt == nil || *d.RecruitmentEndAt != "2022-12-23" {
 		t.Fatalf("recruitment_end_at = %v", d.RecruitmentEndAt)
 	}
-	if d.UpdatedAt == nil || *d.UpdatedAt != expectedRFCTime(1785313897000) {
+	if d.UpdatedAt == nil || *d.UpdatedAt != "2026-07-29T10:31:37+02:00" {
 		t.Fatalf("updated_at = %v", d.UpdatedAt)
 	}
-	if d.InterruptedAt == nil || *d.InterruptedAt != expectedRFCTime(1700000000000) {
+	if d.InterruptedAt == nil || *d.InterruptedAt != "2023-11-14" {
 		t.Fatalf("interrupted_at = %v", d.InterruptedAt)
 	}
 	if d.InterruptionReasonSpanish == nil || *d.InterruptionReasonSpanish != "Interrupción ES" || d.InterruptionReasonEnglish == nil || *d.InterruptionReasonEnglish != "Interruption EN" {
 		t.Fatalf("interruption reasons = %v/%v", d.InterruptionReasonSpanish, d.InterruptionReasonEnglish)
 	}
-	if d.RestartedAt == nil || *d.RestartedAt != expectedRFCTime(1705000000000) {
+	if d.RestartedAt == nil || *d.RestartedAt != "2024-01-11" {
 		t.Fatalf("restarted_at = %v", d.RestartedAt)
 	}
 	if d.RestartReasonSpanish == nil || *d.RestartReasonSpanish != "Reinicio ES" || d.RestartReasonEnglish == nil || *d.RestartReasonEnglish != "Restart EN" {
 		t.Fatalf("restart reasons = %v/%v", d.RestartReasonSpanish, d.RestartReasonEnglish)
 	}
-	if d.PrematureEndSpainAt == nil || *d.PrematureEndSpainAt != expectedRFCTime(1772751600000) {
+	if d.PrematureEndSpainAt == nil || *d.PrematureEndSpainAt != "2026-03-06" {
 		t.Fatalf("premature_end_spain_at = %v", d.PrematureEndSpainAt)
 	}
 	if d.PrematureEndSpainReasonES == nil || *d.PrematureEndSpainReasonES != "Fin prematuro ES" || d.PrematureEndSpainReasonEN == nil || *d.PrematureEndSpainReasonEN != "Premature end EN" {
 		t.Fatalf("premature spain reasons = %v/%v", d.PrematureEndSpainReasonES, d.PrematureEndSpainReasonEN)
 	}
-	if d.PrematureEndGlobalAt == nil || *d.PrematureEndGlobalAt != expectedRFCTime(1773000000000) {
+	if d.PrematureEndGlobalAt == nil || *d.PrematureEndGlobalAt != "2026-03-08" {
 		t.Fatalf("premature_end_global_at = %v", d.PrematureEndGlobalAt)
 	}
 	if d.PrematureEndGlobalReasonES == nil || *d.PrematureEndGlobalReasonES != "Fin global ES" || d.PrematureEndGlobalReasonEN == nil || *d.PrematureEndGlobalReasonEN != "Global end EN" {
 		t.Fatalf("premature global reasons = %v/%v", d.PrematureEndGlobalReasonES, d.PrematureEndGlobalReasonEN)
 	}
-	if d.EndSpainAt == nil || *d.EndSpainAt != expectedRFCTime(1710000000000) {
+	if d.EndSpainAt == nil || *d.EndSpainAt != "2024-03-09" {
 		t.Fatalf("end_spain_at = %v", d.EndSpainAt)
 	}
-	if d.EndGlobalAt == nil || *d.EndGlobalAt != expectedRFCTime(1720000000000) {
+	if d.EndGlobalAt == nil || *d.EndGlobalAt != "2024-07-03" {
 		t.Fatalf("end_global_at = %v", d.EndGlobalAt)
 	}
 
@@ -270,7 +265,7 @@ func TestGetStudyFullNormalization(t *testing.T) {
 		t.Fatalf("drugs len = %d", len(res.Drugs))
 	}
 	d0 := res.Drugs[0]
-	if !d0.Experimental || d0.RoleCode == nil || *d0.RoleCode != 1 {
+	if d0.Experimental == nil || !*d0.Experimental || d0.RoleCode == nil || *d0.RoleCode != 1 {
 		t.Fatalf("first drug should be experimental: %+v", d0)
 	}
 	if d0.Name != "HuMax-TF-ADC" || d0.NameAlt != "HuMax-TF-ADC" || d0.Code == nil || *d0.Code != "PRD952264" {
@@ -279,14 +274,17 @@ func TestGetStudyFullNormalization(t *testing.T) {
 	if d0.AuthorizationNumber != nil || len(d0.ActiveSubstances) != 0 {
 		t.Fatalf("unexpected first drug extras: %+v", d0)
 	}
-	if d0.Orphan == nil || *d0.Orphan || d0.FormSpanish == nil || *d0.FormSpanish != "Not indicated" || d0.FormEnglish == nil || *d0.FormEnglish != "No Indicado" {
+	if d0.Orphan == nil || *d0.Orphan || d0.FormSpanish != nil || d0.FormEnglish != nil {
 		t.Fatalf("unexpected first drug flags/forms: %+v", d0)
 	}
 	if d0.InterventionID == nil || *d0.InterventionID != 83130 || d0.FormCodeID == nil || *d0.FormCodeID != 612 {
 		t.Fatalf("unexpected first drug ids: %+v", d0)
 	}
+	if d0.Route == nil || *d0.Route != "CONCENTRATE FOR SOLUTION FOR INFUSION" || d0.Form == nil || *d0.Form != "SOLUTION FOR INFUSION" {
+		t.Fatalf("unexpected first drug route/form: %+v", d0)
+	}
 	d1 := res.Drugs[1]
-	if d1.Experimental || d1.Name != "Lenvatinib" || len(d1.ActiveSubstances) != 1 || d1.ActiveSubstances[0] != "LENVATINIB MESILATE" {
+	if d1.Experimental == nil || *d1.Experimental || d1.Name != "Lenvatinib" || len(d1.ActiveSubstances) != 1 || d1.ActiveSubstances[0] != "LENVATINIB MESILATE" {
 		t.Fatalf("unexpected second drug: %+v", d1)
 	}
 	if d1.Orphan == nil || !*d1.Orphan || d1.FormSpanish == nil || *d1.FormSpanish != "Cápsula dura" || d1.FormEnglish == nil || *d1.FormEnglish != "Capsule; hard" {
@@ -310,16 +308,16 @@ func TestGetStudyFullNormalization(t *testing.T) {
 	if s0.Department != "Oncology" || s0.PrincipalInvestigator != "Jeronimo Martinez Garcia" {
 		t.Fatalf("unexpected site staff: %+v", s0)
 	}
-	if s0.StatusCode == nil || *s0.StatusCode != 2 || s0.Active == nil || !*s0.Active {
+	if s0.StatusCode == nil || *s0.StatusCode != 2 || s0.Status != SiteClosed || s0.Listed == nil || !*s0.Listed {
 		t.Fatalf("unexpected site status: %+v", s0)
 	}
-	if s0.ActivatedAt == nil || *s0.ActivatedAt != expectedRFCTime(1669935600000) {
+	if s0.ActivatedAt == nil || *s0.ActivatedAt != "2022-12-02" {
 		t.Fatalf("activated_at = %v", s0.ActivatedAt)
 	}
-	if s0.ClosedAt == nil || *s0.ClosedAt != expectedRFCTime(1734390000000) {
+	if s0.ClosedAt == nil || *s0.ClosedAt != "2024-12-17" {
 		t.Fatalf("closed_at = %v", s0.ClosedAt)
 	}
-	if s0.DeletedAt != nil || s0.DeactivatedAt == nil || *s0.DeactivatedAt != expectedRFCTime(1655935200000) {
+	if s0.DeletedAt != nil || s0.DeactivatedAt == nil || *s0.DeactivatedAt != "2022-06-23" {
 		t.Fatalf("unexpected site dates: %+v", s0)
 	}
 

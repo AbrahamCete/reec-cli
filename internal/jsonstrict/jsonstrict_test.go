@@ -18,6 +18,9 @@ func TestValidateStrictJSON(t *testing.T) {
 	}{
 		{name: "simple object", raw: `{"a":1,"b":[true,null,"x"]}`},
 		{name: "escaped key duplicate", raw: `{"a":1,"\u0061":2}`, wantErr: "duplicate key"},
+		{name: "case variant duplicate", raw: `{"euct":1,"EUCT":2}`, wantErr: "duplicate key"},
+		{name: "unicode fold duplicate", raw: `{"rank":1,"ran\u212a":2}`, wantErr: "duplicate key"},
+		{name: "similar distinct keys", raw: `{"id":1,"ids":2}`},
 		{name: "nested duplicate", raw: `{"a":{"x":1,"x":2}}`, wantErr: "duplicate key"},
 		{name: "unpaired high surrogate", raw: `{"s":"\uD800"}`, wantErr: "unpaired"},
 		{name: "unpaired low surrogate", raw: `{"s":"\uDC00"}`, wantErr: "unpaired"},

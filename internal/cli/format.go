@@ -106,39 +106,28 @@ func fallbackDash(s string) string {
 	return c
 }
 
-func optStrDash(s *string) string {
-	if s == nil {
-		return "-"
-	}
-	return fallbackDash(*s)
+// upstreamLabels translates the REec dictionary keys shown by --human, using the registry's
+// own English wording. JSON output keeps the raw keys.
+var upstreamLabels = map[string]string{
+	"reec.dicc.reclut.activo":       "Active",
+	"reec.dicc.reclut.finalizado":   "Finished",
+	"reec.dicc.reclut.finrecluta":   "End of recruitment",
+	"reec.dicc.reclut.interrumpido": "Halted",
+	"reec.dicc.reclut.noiniciado":   "Not initiated",
+	"reec.dicc.reclut.prematuro":    "Premature end",
+	"reec.dicc.reclut.reclutando":   "Recruiting",
+	"reec.fase.uno":                 "Phase I",
+	"reec.fase.dos":                 "Phase II",
+	"reec.fase.tres":                "Phase III",
+	"reec.fase.cuatro":              "Phase IV",
 }
 
-func optIntDash(n *int64) string {
-	if n == nil {
-		return "-"
+// upstreamLabel returns the label for a dictionary key, or the key itself when it is unknown.
+func upstreamLabel(key string) string {
+	if label, ok := upstreamLabels[strings.TrimSpace(key)]; ok {
+		return label
 	}
-	return fmt.Sprintf("%d", *n)
-}
-
-func optBoolDash(b *bool) string {
-	if b == nil {
-		return "-"
-	}
-	if *b {
-		return "yes"
-	}
-	return "no"
-}
-
-func truncate(s string, max int) string {
-	r := []rune(s)
-	if len(r) <= max {
-		return s
-	}
-	if max <= 1 {
-		return string(r[:max])
-	}
-	return string(r[:max-1]) + "…"
+	return fallbackDash(key)
 }
 
 func writeSourceFooter(buf *bytes.Buffer, src reec.Source, loopback bool) {
@@ -166,6 +155,9 @@ func renderSearchHuman(ctx context.Context, w io.Writer, res *reec.SearchResult)
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "REec search %q: showing %d of %d results (offset %d, limit %d, has_more=%t)\n",
 		sanitizeText(res.Query), res.Returned, res.TotalResults, res.Offset, res.Limit, res.HasMore)
+	if res.QueryCorrected {
+		fmt.Fprintf(&buf, "Query corrected upstream: searched %q instead\n", sanitizeText(res.ExecutedQuery))
+	}
 	for _, warn := range res.Warnings {
 		fmt.Fprintf(&buf, "Warning: %s\n", sanitizeText(warn))
 	}
@@ -200,7 +192,7 @@ func renderStudyHuman(ctx context.Context, w io.Writer, res *reec.StudyResult) e
 		idPart = fmt.Sprintf(" (REec ID %d)", *res.ID)
 	}
 	fmt.Fprintf(&buf, "Study %s%s — %s\n", fallbackDash(res.EUCT), idPart, fallbackDash(title))
-	fmt.Fprintf(&buf, "Recruitment status: %s\n", fallbackDash(res.Identification.RecruitmentStatus))
+	fmt.Fprintf(&buf, "Recruitment status: %s\n", upstreamLabel(res.Identification.RecruitmentStatus))
 	if res.Identification.ProtocolCode != nil {
 		fmt.Fprintf(&buf, "Protocol code: %s\n", fallbackDash(*res.Identification.ProtocolCode))
 	}
@@ -217,21 +209,34 @@ func renderStudyHuman(ctx context.Context, w io.Writer, res *reec.StudyResult) e
 		fmt.Fprintf(&buf, "Sponsor: %s (%s)\n", fallbackDash(res.Sponsor.Name), country)
 	}
 	if len(res.Phases) > 0 {
-		fmt.Fprintf(&buf, "Phases: %s\n", sanitizeText(strings.Join(res.Phases, ", ")))
+		phases := make([]string, 0, len(res.Phases))
+		for _, p := range res.Phases {
+			phases = append(phases, upstreamLabel(p))
+		}
+		fmt.Fprintf(&buf, "Phases: %s\n", strings.Join(phases, ", "))
 	} else {
 		fmt.Fprintln(&buf, "Phases: -")
 	}
+	writeStudyDates(&buf, res.Identification.Dates)
 	fmt.Fprintf(&buf, "Drugs (%d):\n", len(res.Drugs))
 	for _, d := range res.Drugs {
-		role := "comparator"
-		if d.Experimental {
-			role = "experimental"
+		role := "role not reported"
+		if d.Experimental != nil {
+			role = "comparator"
+			if *d.Experimental {
+				role = "experimental"
+			}
 		}
 		extras := make([]string, 0, 3)
 		if len(d.ActiveSubstances) > 0 {
 			extras = append(extras, "substances="+strings.Join(d.ActiveSubstances, "|"))
 		}
-		if d.FormSpanish != nil {
+		if d.Route != nil {
+			extras = append(extras, "route="+*d.Route)
+		}
+		if d.Form != nil {
+			extras = append(extras, "form="+*d.Form)
+		} else if d.FormSpanish != nil {
 			extras = append(extras, "form="+*d.FormSpanish)
 		}
 		line := fmt.Sprintf("  - %s [%s]", fallbackDash(d.Name), role)
@@ -242,14 +247,89 @@ func renderStudyHuman(ctx context.Context, w io.Writer, res *reec.StudyResult) e
 	}
 	fmt.Fprintf(&buf, "Sites (%d):\n", len(res.Sites))
 	for _, s := range res.Sites {
-		fmt.Fprintf(&buf, "  - %s — %s, %s\n", fallbackDash(s.Name), fallbackDash(s.City), fallbackDash(s.Province))
+		fmt.Fprintf(&buf, "  - %s — %s, %s [%s]\n", fallbackDash(s.Name), fallbackDash(s.City), fallbackDash(s.Province), siteStatusText(s))
 	}
 	fmt.Fprintf(&buf, "Ethics committees (%d):\n", len(res.EthicsCommittees))
 	for _, c := range res.EthicsCommittees {
 		fmt.Fprintf(&buf, "  - %s — %s\n", fallbackDash(c.Name), fallbackDash(c.City))
 	}
+	for _, warn := range res.Warnings {
+		fmt.Fprintf(&buf, "Warning: %s\n", sanitizeText(warn))
+	}
 	writeSourceFooter(&buf, res.Source, res.LoopbackOverride)
 	return writeContext(ctx, w, buf.Bytes())
+}
+
+// writeStudyDates prints every reported milestone. The last update always appears because the
+// AEMPS legal notice obliges reusers to cite it.
+func writeStudyDates(buf *bytes.Buffer, d reec.StudyDates) {
+	updated := "not reported"
+	if d.UpdatedAt != nil {
+		updated = fallbackDash(*d.UpdatedAt)
+	}
+	fmt.Fprintf(buf, "Last updated in REec: %s\n", updated)
+	fmt.Fprintln(buf, "Dates:")
+	reported := false
+	for _, item := range []struct {
+		label  string
+		date   *string
+		reason *string
+	}{
+		{"Authorized", d.AuthorizedAt, nil},
+		{"Start", d.StartAt, nil},
+		{"First patient", d.FirstPatientAt, nil},
+		{"Recruitment end", d.RecruitmentEndAt, nil},
+		{"Interrupted", d.InterruptedAt, firstText(d.InterruptionReasonSpanish, d.InterruptionReasonEnglish)},
+		{"Restarted", d.RestartedAt, firstText(d.RestartReasonSpanish, d.RestartReasonEnglish)},
+		{"Premature end in Spain", d.PrematureEndSpainAt, firstText(d.PrematureEndSpainReasonES, d.PrematureEndSpainReasonEN)},
+		{"Premature global end", d.PrematureEndGlobalAt, firstText(d.PrematureEndGlobalReasonES, d.PrematureEndGlobalReasonEN)},
+		{"End in Spain", d.EndSpainAt, nil},
+		{"Global end", d.EndGlobalAt, nil},
+	} {
+		if item.date == nil {
+			continue
+		}
+		reported = true
+		fmt.Fprintf(buf, "  - %s: %s", item.label, fallbackDash(*item.date))
+		if item.reason != nil {
+			fmt.Fprintf(buf, " (%s)", fallbackDash(*item.reason))
+		}
+		fmt.Fprintln(buf)
+	}
+	if !reported {
+		fmt.Fprintln(buf, "  - none reported")
+	}
+}
+
+// firstText returns the first candidate with visible text, or nil.
+func firstText(candidates ...*string) *string {
+	for _, s := range candidates {
+		if s != nil && strings.TrimSpace(*s) != "" {
+			return s
+		}
+	}
+	return nil
+}
+
+// siteStatusText renders a site state with the date it took effect, when reported.
+func siteStatusText(s reec.StudySite) string {
+	text := fallbackDash(s.Status)
+	var since *string
+	switch s.Status {
+	case reec.SiteInactive:
+		since = s.DeactivatedAt
+	case reec.SiteActive:
+		since = s.ActivatedAt
+	case reec.SiteClosed:
+		since = s.ClosedAt
+	}
+	if since != nil {
+		text += " since " + fallbackDash(*since)
+	}
+	if s.Listed != nil && !*s.Listed {
+		text += ", deleted from the study"
+	}
+	return text
 }
 
 func renderFilterPreview(buf *bytes.Buffer, title string, entries []reec.FilterEntry) {
@@ -270,12 +350,21 @@ func renderFilterPreview(buf *bytes.Buffer, title string, entries []reec.FilterE
 
 func renderFiltersHuman(ctx context.Context, w io.Writer, res *reec.FiltersResult) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "REec official filter catalogs: CCAA=%d, therapeutic areas=%d, ATC codes=%d, hospitals=%d\n",
-		res.Counts.CCAA, res.Counts.TherapeuticAreas, res.Counts.ATCCodes, res.Counts.Hospitals)
-	renderFilterPreview(&buf, "Autonomous Communities (CCAA)", res.CCAA)
-	renderFilterPreview(&buf, "Therapeutic areas", res.TherapeuticAreas)
-	renderFilterPreview(&buf, "ATC codes", res.ATCCodes)
-	renderFilterPreview(&buf, "Hospitals", res.Hospitals)
+	fmt.Fprintln(&buf, "REec official filter catalogs")
+	for _, cat := range []struct {
+		title   string
+		entries []reec.FilterEntry
+	}{
+		{"Autonomous Communities (CCAA)", res.CCAA},
+		{"Therapeutic areas", res.TherapeuticAreas},
+		{"ATC codes", res.ATCCodes},
+		{"Hospitals", res.Hospitals},
+	} {
+		// nil means the catalog was not requested; an empty one is still shown with 0 entries.
+		if cat.entries != nil {
+			renderFilterPreview(&buf, cat.title, cat.entries)
+		}
+	}
 	for _, warn := range res.Warnings {
 		fmt.Fprintf(&buf, "Warning: %s\n", sanitizeText(warn))
 	}

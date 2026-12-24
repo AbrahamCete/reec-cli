@@ -90,7 +90,7 @@ func TestSearchPaginationAndEncoding(t *testing.T) {
 	})
 
 	t.Run("latin1 bytes decoded to UTF-8", func(t *testing.T) {
-		body := []byte(`{"processing_time_seconds":0.2,"query":"cáncer","total_results":1,"trials":[{"euct":"2014-000001-01","id":1,"title":"C` + "\xe1" + `ncer","rank":1}]}`)
+		body := []byte(`{"processing_time_seconds":0.2,"query":"c` + "\xe1" + `ncer","total_results":1,"trials":[{"euct":"2014-000001-01","id":1,"title":"C` + "\xe1" + `ncer","rank":1}]}`)
 		srv, _, _ := searchTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write(body)
 		})

@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	_ "time/tzdata" // Europe/Madrid must resolve on hosts without a zone database
 
 	"github.com/AbrahamCete/reec-cli/internal/jsonstrict"
 )
@@ -180,7 +182,12 @@ func (a rawArray) optFlag(i int) (*bool, error) {
 	return &v, nil
 }
 
-func (a rawArray) msDate(i int) (*string, error) {
+// madridLocation is the zone REec uses for its milestone timestamps.
+var madridLocation = sync.OnceValues(func() (*time.Location, error) {
+	return time.LoadLocation("Europe/Madrid")
+})
+
+func (a rawArray) madridTime(i int, layout string) (*string, error) {
 	n, err := a.optFlexInt(i)
 	if err != nil {
 		return nil, err
@@ -191,9 +198,20 @@ func (a rawArray) msDate(i int) (*string, error) {
 	if *n < 0 {
 		return nil, fmt.Errorf("field %d timestamp is negative", i)
 	}
-	formatted := time.UnixMilli(*n).UTC().Format(time.RFC3339)
+	loc, err := madridLocation()
+	if err != nil {
+		return nil, fmt.Errorf("field %d: Europe/Madrid time zone is unavailable", i)
+	}
+	formatted := time.UnixMilli(*n).In(loc).Format(layout)
 	return &formatted, nil
 }
+
+// civilDate reads a milestone date. REec stores it as midnight in Europe/Madrid, so the
+// calendar day is only correct in that zone.
+func (a rawArray) civilDate(i int) (*string, error) { return a.madridTime(i, time.DateOnly) }
+
+// instant reads a real timestamp and keeps its Europe/Madrid offset.
+func (a rawArray) instant(i int) (*string, error) { return a.madridTime(i, time.RFC3339) }
 
 // scalarString accepts either a JSON string or an exact JSON integer.
 func (a rawArray) scalarString(i int) (string, error) {

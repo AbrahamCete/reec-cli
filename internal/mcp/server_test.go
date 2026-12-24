@@ -31,12 +31,15 @@ func mcpJSON(t *testing.T, v any) []byte {
 func startMockMCPServer(t *testing.T, delay time.Duration, hitCounter *atomic.Int32) *httptest.Server {
 	t.Helper()
 	ident := make([]any, 52)
+	ident[0] = 28244
 	ident[3] = "2023-508832-68-00"
 	ident[5] = "MCP Study \u202eTitle\u0085"
 	ident[39] = 777
 	info := make([]any, 30)
+	info[0] = 28244
 	info[1] = "MCP Study Title"
 	sponsor := make([]any, 12)
+	sponsor[0] = 28244
 	sponsor[1] = "MCP Sponsor"
 	fixtures := map[string][]byte{
 		"getDetailIdentifiacionByIdEstudio": mcpJSON(t, ident),
@@ -71,7 +74,7 @@ func startMockMCPServer(t *testing.T, delay time.Duration, hitCounter *atomic.In
 			}
 			payload := map[string]any{
 				"processing_time_seconds": 0.25,
-				"query":                   q,
+				"query":                   map[string]string{"true": "corrected ", "false": ""}[r.URL.Query().Get("correct_query")] + q,
 				"total_results":           1,
 				"trials": []map[string]any{
 					{"euct": "2014-000001-01", "id": 1, "title": "Trial \u0085\u009b \u202eTitle", "indication": "Indication", "relevance": "alta", "rank": 1},
@@ -259,7 +262,7 @@ func TestMCPThreePhaseHandshakeAndAllFourTools(t *testing.T) {
 		t.Fatalf("study tool result: %v %s", err, toolResultText(t, byID[8]))
 	}
 	var filtersRes reec.FiltersResult
-	if err := json.Unmarshal([]byte(toolResultText(t, byID[9])), &filtersRes); err != nil || filtersRes.Counts.CCAA != 1 || filtersRes.Counts.Hospitals != 1 {
+	if err := json.Unmarshal([]byte(toolResultText(t, byID[9])), &filtersRes); err != nil || len(filtersRes.CCAA) != 1 || len(filtersRes.Hospitals) != 1 {
 		t.Fatalf("filters tool result: %v %s", err, toolResultText(t, byID[9]))
 	}
 
@@ -716,15 +719,18 @@ func TestMCPPreIOValidationZeroUpstreamHits(t *testing.T) {
 		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"reec_search_trials","arguments":{"query":"melanoma","bogus":"1"}}}`,
 		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"reec_count","arguments":{"x":1}}}`,
 		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"reec_list_filters","arguments":{"x":1}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"reec_list_filters","arguments":{"catalog":"bogus"}}}`,
+		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"reec_list_filters","arguments":{"catalog":""}}}`,
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"reec_search_trials","arguments":{"query":"melanoma","correct_query":"true"}}}`,
 	}
 	resps, _, err := runBatch(t, client, lines)
 	if err != nil {
 		t.Fatalf("ServeStdio failed: %v", err)
 	}
-	if len(resps) != 7 {
-		t.Fatalf("expected 7 responses, got %d", len(resps))
+	if len(resps) != 10 {
+		t.Fatalf("expected 10 responses, got %d", len(resps))
 	}
-	for i := 1; i < 7; i++ {
+	for i := 1; i < len(resps); i++ {
 		res, ok := resps[i]["result"].(map[string]any)
 		if !ok || res["isError"] != true {
 			t.Fatalf("response %d must be isError:true validation envelope, got %v", i, resps[i])
@@ -801,6 +807,45 @@ func TestMCPC1AndBiDiWireEscaping(t *testing.T) {
 		if !strings.Contains(rawOut, want) {
 			t.Fatalf("expected escaped %s on MCP wire", want)
 		}
+	}
+}
+
+func TestMCPOptionalToolArguments(t *testing.T) {
+	srv := startMockMCPServer(t, 0, nil)
+	defer srv.Close()
+	client := reec.NewClient(reec.WithBaseURL(srv.URL), reec.WithRetryDelay(0))
+	resps, _, err := runBatch(t, client, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"reec_search_trials","arguments":{"query":"melanoma"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"reec_search_trials","arguments":{"query":"melanoma","correct_query":true}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"reec_list_filters","arguments":{"catalog":"codigos_atc"}}}`,
+	})
+	if err != nil || len(resps) != 4 {
+		t.Fatalf("responses=%d err=%v", len(resps), err)
+	}
+	payload := map[int]map[string]any{}
+	for _, r := range resps {
+		id := int(r["id"].(float64))
+		if id == 1 {
+			continue
+		}
+		var out map[string]any
+		if err := json.Unmarshal([]byte(toolResultText(t, r)), &out); err != nil {
+			t.Fatal(err)
+		}
+		payload[id] = out
+	}
+	if p := payload[2]; p["correct_query"] != false || p["query_corrected"] != false || p["executed_query"] != "melanoma" {
+		t.Errorf("default search = %v", p)
+	}
+	if p := payload[3]; p["correct_query"] != true || p["query_corrected"] != true || p["query"] != "melanoma" || p["executed_query"] != "corrected melanoma" {
+		t.Errorf("corrected search = %v", p)
+	}
+	_, hasATC := payload[4]["codigos_atc"]
+	_, hasHospitals := payload[4]["hospitales"]
+	if !hasATC || hasHospitals {
+		t.Errorf("single catalog = %v", payload[4])
 	}
 }
 

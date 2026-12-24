@@ -1804,22 +1804,23 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "reec_search_trials",
-			Description: "Search REec clinical trials through the ARISE full-text endpoint and return locally paginated results with exact total_results, returned, and has_more metadata. Strictly read-only.",
+			Description: "Search REec clinical trials through the ARISE full-text endpoint and return locally paginated results with total_results, returned, and has_more metadata. The query is searched exactly as written unless correct_query is true. English terms usually match far more trials; a Spanish phrase can miss nearly all of them ('cáncer de mama' finds about 8 trials, 'breast cancer' about 830): prefer English terms or set correct_query. Strictly read-only.",
 			Annotations: ann,
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"required":             []string{"query"},
 				"properties": map[string]any{
-					"query":  map[string]any{"type": "string", "description": "Search text (UTF-8, 1..256 characters, no control or BiDi characters)"},
-					"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": reec.MaxLimit, "default": reec.DefaultLimit, "description": "Maximum trials to return (1..200, default 25)"},
-					"offset": map[string]any{"type": "integer", "minimum": 0, "maximum": reec.MaxOffset, "default": 0, "description": "Local pagination offset"},
+					"query":         map[string]any{"type": "string", "description": "Search text (UTF-8, 1..256 characters, no control or BiDi characters)"},
+					"limit":         map[string]any{"type": "integer", "minimum": 1, "maximum": reec.MaxLimit, "default": reec.DefaultLimit, "description": "Maximum trials to return (1..200, default 25)"},
+					"offset":        map[string]any{"type": "integer", "minimum": 0, "maximum": reec.MaxOffset, "default": 0, "description": "Local pagination offset"},
+					"correct_query": map[string]any{"type": "boolean", "default": false, "description": "Let REec repair or translate the query before searching (slower). The result reports query_corrected and executed_query."},
 				},
 			},
 		},
 		{
 			Name:        "reec_get_study",
-			Description: "Get full details for a single REec clinical trial by EUCT / EudraCT identifier, including identification, information, sponsor, drugs, phases, sites, and ethics committees. Uses an ephemeral per-call session cookie. Strictly read-only.",
+			Description: "Get full details for a single REec clinical trial by EUCT / EudraCT identifier, including identification, information, sponsor, drugs, phases, sites, and ethics committees. Dates are Europe/Madrid calendar dates; only sites with status 'active' are open ('inactive' has not started recruiting, 'closed' has ended). Uses an ephemeral per-call session cookie. Strictly read-only.",
 			Annotations: ann,
 			InputSchema: map[string]any{
 				"type":                 "object",
@@ -1832,12 +1833,14 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "reec_list_filters",
-			Description: "List official REec filter catalogs: Autonomous Communities (CCAA), therapeutic areas, ATC codes, and hospitals. Strictly read-only.",
+			Description: "List official REec filter catalogs: Autonomous Communities (CCAA), therapeutic areas, ATC codes, and hospitals. All four together exceed 1 MB; pass catalog to fetch only the one needed. Strictly read-only.",
 			Annotations: ann,
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
-				"properties":           map[string]any{},
+				"properties": map[string]any{
+					"catalog": map[string]any{"type": "string", "enum": reec.FilterCatalogs(), "description": "Fetch only this catalog (default: all four)"},
+				},
 			},
 		},
 	}
@@ -2021,7 +2024,7 @@ func callCount(ctx context.Context, client *reec.Client, id json.RawMessage, arg
 }
 
 func callSearchTrials(ctx context.Context, client *reec.Client, id json.RawMessage, args map[string]json.RawMessage) rpcResponse {
-	if err := checkAllowedArgs(args, map[string]bool{"query": true, "limit": true, "offset": true}); err != nil {
+	if err := checkAllowedArgs(args, map[string]bool{"query": true, "limit": true, "offset": true, "correct_query": true}); err != nil {
 		return toolErrorResponse(id, err)
 	}
 	rawQuery, ok := args["query"]
@@ -2040,7 +2043,13 @@ func callSearchTrials(ctx context.Context, client *reec.Client, id json.RawMessa
 	if err != nil {
 		return toolErrorResponse(id, err)
 	}
-	res, err := client.Search(ctx, validated, limit, offset)
+	correctQuery := false
+	if raw, ok := args["correct_query"]; ok {
+		if err := decodeStrictBoolToken(raw, &correctQuery); err != nil {
+			return toolErrorResponse(id, &reec.ValidationError{Message: "argument \"correct_query\" must be a boolean"})
+		}
+	}
+	res, err := client.SearchWithOptions(ctx, validated, reec.SearchOptions{Limit: limit, Offset: offset, CorrectQuery: correctQuery})
 	if err != nil {
 		return toolErrorResponse(id, err)
 	}
@@ -2071,10 +2080,19 @@ func callGetStudy(ctx context.Context, client *reec.Client, id json.RawMessage, 
 }
 
 func callListFilters(ctx context.Context, client *reec.Client, id json.RawMessage, args map[string]json.RawMessage) rpcResponse {
-	if err := checkAllowedArgs(args, map[string]bool{}); err != nil {
+	if err := checkAllowedArgs(args, map[string]bool{"catalog": true}); err != nil {
 		return toolErrorResponse(id, err)
 	}
-	res, err := client.Filters(ctx)
+	catalog := ""
+	if raw, ok := args["catalog"]; ok {
+		if err := decodeStrictStringToken(raw, &catalog); err != nil {
+			return toolErrorResponse(id, &reec.ValidationError{Message: "argument \"catalog\" must be a string"})
+		}
+		if err := reec.ValidateCatalog(catalog); err != nil {
+			return toolErrorResponse(id, err)
+		}
+	}
+	res, err := client.FilterCatalog(ctx, catalog)
 	if err != nil {
 		return toolErrorResponse(id, err)
 	}

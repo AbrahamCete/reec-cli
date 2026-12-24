@@ -53,6 +53,15 @@ func TestRepoConfigAndDocsContracts(t *testing.T) {
 		}
 	}
 
+	// A tag must not publish a target that the release job never compiled first.
+	verify, _, _ := strings.Cut(rel, "\n  release:")
+	for _, step := range []string{"Compile Windows test binaries", "Cross-compile all release targets"} {
+		want := workflowStep(ci, step)
+		if want == "" || workflowStep(verify, step) != want {
+			t.Errorf("release verify job must run the CI step %q", step)
+		}
+	}
+
 	docsRaw, err := os.ReadFile(filepath.Join(root, "docs", "reforma-digital-README.md"))
 	if err != nil {
 		t.Fatalf("read docs: %v", err)
@@ -76,4 +85,14 @@ func TestRepoConfigAndDocsContracts(t *testing.T) {
 	if !strings.Contains(string(gomodRaw), "go 1.24") {
 		t.Fatalf("go.mod must declare go 1.24:\n%s", string(gomodRaw))
 	}
+}
+
+// workflowStep returns the trimmed body of a named step, or "" when it is absent.
+func workflowStep(workflow, name string) string {
+	_, rest, found := strings.Cut(workflow, "- name: "+name+"\n")
+	if !found {
+		return ""
+	}
+	body, _, _ := strings.Cut(rest, "- name:")
+	return strings.TrimSpace(body)
 }

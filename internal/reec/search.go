@@ -2,37 +2,117 @@ package reec
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
-type rawSearchTrial struct {
-	Deprioritized              bool   `json:"deprioritized"`
-	EUCT                       string `json:"euct"`
-	ID                         int64  `json:"id"`
-	InclusionExclusionCriteria bool   `json:"inclusion_exclusion_criteria"`
-	Indication                 string `json:"indication"`
-	Rank                       int    `json:"rank"`
-	Relevance                  string `json:"relevance"`
-	ShowTangentialBefore       bool   `json:"show_tangential_before"`
-	Title                      string `json:"title"`
-	URL                        string `json:"url"`
+// SearchOptions controls local pagination and upstream query correction.
+type SearchOptions struct {
+	Limit  int
+	Offset int
+	// CorrectQuery lets ARISE repair or translate the query before searching. It is off by
+	// default so that the text searched is always the text the caller wrote.
+	CorrectQuery bool
 }
 
 type rawSearchResponse struct {
-	ProcessingTimeSeconds *float64         `json:"processing_time_seconds"`
-	Query                 string           `json:"query"`
-	TotalResults          *int             `json:"total_results"`
-	Trials                []rawSearchTrial `json:"trials"`
+	ProcessingTimeSeconds *float64
+	Query                 string
+	QueryRepair           *QueryRepair
+	TotalResults          *int
+	Trials                []Trial
 }
 
-// Search queries the keyless ARISE full-text endpoint and applies deterministic local
-// pagination over the single returned result array, reporting exact total_results,
-// returned, and has_more values.
+// jsonObject is a decoded JSON object with exact, case-sensitive keys. encoding/json matches
+// struct fields case-insensitively, which would let a renamed key pass as the expected one.
+type jsonObject map[string]json.RawMessage
+
+// field decodes key into dst. A missing or null required key is an error; a missing or null
+// optional key leaves dst untouched.
+func (o jsonObject) field(key string, required bool, dst any) error {
+	raw, ok := o[key]
+	if !ok || string(trimJSONWhitespace(raw)) == "null" {
+		if required {
+			return fmt.Errorf("%s is missing", key)
+		}
+		return nil
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return fmt.Errorf("%s has an unexpected type", key)
+	}
+	return nil
+}
+
+func decodeSearchResponse(body []byte) (*rawSearchResponse, error) {
+	var root jsonObject
+	if err := decodeStrictJSON(body, &root); err != nil {
+		return nil, err
+	}
+	var out rawSearchResponse
+	var rows []jsonObject
+	var repair jsonObject
+	if err := errors.Join(
+		root.field("total_results", true, &out.TotalResults),
+		root.field("trials", true, &rows),
+		root.field("query", false, &out.Query),
+		root.field("processing_time_seconds", false, &out.ProcessingTimeSeconds),
+		root.field("query_repair", false, &repair),
+	); err != nil {
+		return nil, err
+	}
+	if repair != nil {
+		out.QueryRepair = &QueryRepair{}
+		if err := errors.Join(
+			repair.field("original", true, &out.QueryRepair.Original),
+			repair.field("repaired", true, &out.QueryRepair.Repaired),
+		); err != nil {
+			return nil, fmt.Errorf("query_repair: %w", err)
+		}
+	}
+	out.Trials = make([]Trial, 0, len(rows))
+	for i, row := range rows {
+		var t Trial
+		// title is required but may be empty: REec publishes a few untitled trials.
+		if err := errors.Join(
+			row.field("euct", true, &t.EUCT),
+			row.field("id", true, &t.ID),
+			row.field("rank", true, &t.Rank),
+			row.field("title", true, &t.Title),
+			row.field("indication", false, &t.Indication),
+			row.field("relevance", false, &t.Relevance),
+			row.field("url", false, &t.URL),
+			row.field("deprioritized", false, &t.Deprioritized),
+			row.field("inclusion_exclusion_criteria", false, &t.InclusionExclusionCriteria),
+			row.field("show_tangential_before", false, &t.ShowTangentialBefore),
+		); err != nil {
+			return nil, fmt.Errorf("trial row %d: %w", i, err)
+		}
+		if strings.TrimSpace(t.EUCT) == "" {
+			return nil, fmt.Errorf("trial row %d: euct is empty", i)
+		}
+		if t.ID < 0 || t.Rank < 0 {
+			return nil, fmt.Errorf("trial row %d: negative id or rank", i)
+		}
+		out.Trials = append(out.Trials, t)
+	}
+	return &out, nil
+}
+
+// Search runs SearchWithOptions without query correction.
 func (c *Client) Search(ctx context.Context, rawQuery string, limit, offset int) (*SearchResult, error) {
+	return c.SearchWithOptions(ctx, rawQuery, SearchOptions{Limit: limit, Offset: offset})
+}
+
+// SearchWithOptions queries the keyless ARISE full-text endpoint and applies deterministic
+// local pagination over the single returned result array, reporting exact total_results,
+// returned, and has_more values.
+func (c *Client) SearchWithOptions(ctx context.Context, rawQuery string, opts SearchOptions) (*SearchResult, error) {
+	limit, offset := opts.Limit, opts.Offset
 	q, err := ValidateQuery(rawQuery)
 	if err != nil {
 		return nil, err
@@ -44,52 +124,42 @@ func (c *Client) Search(ctx context.Context, rawQuery string, limit, offset int)
 	ctx, cancel := withDefaultTimeout(ctx, defaultHTTPTimeout)
 	defer cancel()
 
-	// Encode the search term as a query value; correct_query=false disables upstream autocorrection.
-	path := "/reec/arise/search?q=" + url.QueryEscape(q) + "&correct_query=false"
+	path := "/reec/arise/search?q=" + url.QueryEscape(q) + "&correct_query=" + strconv.FormatBool(opts.CorrectQuery)
 	res, err := c.request(ctx, c.httpClient, http.MethodGet, path, nil, "", "application/json", "search")
 	if err != nil {
 		return nil, err
 	}
 
-	var raw rawSearchResponse
-	if err := decodeStrictJSON(res.Body, &raw); err != nil {
+	raw, err := decodeSearchResponse(res.Body)
+	if err != nil {
 		return nil, &UpstreamError{Message: "invalid search JSON response: " + RedactSensitive(err.Error())}
 	}
-	if raw.TotalResults == nil || *raw.TotalResults < 0 {
+	if *raw.TotalResults < 0 {
 		return nil, &UpstreamError{Message: "search response is missing a valid total_results value"}
 	}
-	if raw.ProcessingTimeSeconds != nil {
-		if math.IsNaN(*raw.ProcessingTimeSeconds) || math.IsInf(*raw.ProcessingTimeSeconds, 0) || *raw.ProcessingTimeSeconds < 0 {
-			return nil, &UpstreamError{Message: "search response contained an invalid processing_time_seconds value"}
-		}
+	if raw.ProcessingTimeSeconds != nil && *raw.ProcessingTimeSeconds < 0 {
+		return nil, &UpstreamError{Message: "search response contained an invalid processing_time_seconds value"}
 	}
 
 	total := *raw.TotalResults
-	trials := make([]Trial, 0, len(raw.Trials))
-	for _, t := range raw.Trials {
-		if t.ID < 0 || t.Rank < 0 {
-			return nil, &UpstreamError{Message: "search response contained negative trial id or rank"}
-		}
-		trials = append(trials, Trial{
-			EUCT:                       t.EUCT,
-			ID:                         t.ID,
-			Title:                      t.Title,
-			Indication:                 t.Indication,
-			Relevance:                  t.Relevance,
-			Rank:                       t.Rank,
-			Deprioritized:              t.Deprioritized,
-			InclusionExclusionCriteria: t.InclusionExclusionCriteria,
-			ShowTangentialBefore:       t.ShowTangentialBefore,
-			URL:                        t.URL,
-		})
-	}
-
-	var warnings []string
-	if len(trials) != total {
+	trials := raw.Trials
+	warnings := encodingWarnings("search", res.Body)
+	switch {
+	case len(trials) < total:
+		warnings = append(warnings, fmt.Sprintf("upstream reported total_results=%d but returned only %d trial rows; results beyond offset %d cannot be retrieved", total, len(trials), len(trials)))
+	case len(trials) > total:
 		warnings = append(warnings, fmt.Sprintf("upstream reported total_results=%d but returned %d trial rows", total, len(trials)))
 	}
-	if raw.Query != "" && raw.Query != q {
-		warnings = append(warnings, fmt.Sprintf("upstream echoed a different query value %q", raw.Query))
+
+	// ARISE reports the text it searched. With correction enabled a translation shows up only
+	// there: query_repair can repeat the original text.
+	executed := strings.TrimSpace(raw.Query)
+	corrected := executed != "" && executed != q
+	switch {
+	case corrected && !opts.CorrectQuery:
+		warnings = append(warnings, fmt.Sprintf("upstream searched a different query %q although correction was disabled", executed))
+	case executed == "" && opts.CorrectQuery:
+		warnings = append(warnings, "upstream did not report the query it executed, so a correction cannot be ruled out")
 	}
 
 	start := offset
@@ -102,24 +172,21 @@ func (c *Client) Search(ctx context.Context, rawQuery string, limit, offset int)
 	}
 	page := make([]Trial, 0, end-start)
 	page = append(page, trials[start:end]...)
-	hasMore := end < len(trials)
-	if offset > len(trials) {
-		hasMore = false
-	}
+	// Rows the upstream counted but did not send still exist, so they count as more.
+	hasMore := offset+len(page) < max(total, len(trials))
 
-	processing := raw.ProcessingTimeSeconds
-	resQuery := q
-	if strings.TrimSpace(raw.Query) != "" {
-		resQuery = raw.Query
-	}
 	return &SearchResult{
-		Query:                 resQuery,
+		Query:                 q,
+		CorrectQuery:          opts.CorrectQuery,
+		QueryCorrected:        corrected,
+		ExecutedQuery:         executed,
+		QueryRepair:           raw.QueryRepair,
 		TotalResults:          total,
 		Returned:              len(page),
 		Limit:                 limit,
 		Offset:                offset,
 		HasMore:               hasMore,
-		ProcessingTimeSeconds: processing,
+		ProcessingTimeSeconds: raw.ProcessingTimeSeconds,
 		Trials:                page,
 		Source:                DefaultSource(),
 		RetrievedAt:           c.nowRFC3339(),

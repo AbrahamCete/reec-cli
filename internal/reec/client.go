@@ -468,7 +468,13 @@ func isPermanentTLSError(err error) bool {
 	var certInvalid x509.CertificateInvalidError
 	var sysRoots x509.SystemRootsError
 	var recordHdr tls.RecordHeaderError
-	return errors.As(err, &unknownAuth) ||
+	var alert tls.AlertError
+	var opErr *net.OpError
+	// crypto/tls reports fatal alerts as net.OpError with these operations.
+	if errors.As(err, &opErr) && (opErr.Op == "remote error" || opErr.Op == "local error") {
+		return true
+	}
+	return errors.As(err, &alert) || errors.As(err, &unknownAuth) ||
 		errors.As(err, &hostErr) ||
 		errors.As(err, &certInvalid) ||
 		errors.As(err, &sysRoots) ||
@@ -578,7 +584,7 @@ func (c *Client) request(ctx context.Context, hc *http.Client, method, path stri
 				return nil, &UpstreamError{Message: RedactSensitive(nr.err.Error())}
 			}
 			if isPermanentTLSError(err) {
-				return nil, &UpstreamError{Message: fmt.Sprintf("TLS verification failed for %s: %s", label, RedactSensitive(err.Error()))}
+				return nil, &UpstreamError{Message: fmt.Sprintf("TLS connection failed for %s: %s", label, RedactSensitive(err.Error()))}
 			}
 			if isDecompressionError(err) {
 				return nil, &UpstreamError{Message: fmt.Sprintf("decompression error for %s: %s", label, RedactSensitive(err.Error()))}
@@ -634,7 +640,11 @@ func (c *Client) request(ctx context.Context, hc *http.Client, method, path stri
 				Message:    fmt.Sprintf("upstream rejected %s request with HTTP %d", label, resp.StatusCode),
 			}
 		case http.StatusNotFound:
-			return nil, &NotFoundError{Message: fmt.Sprintf("upstream resource not found for %s (HTTP 404)", label)}
+			return nil, &UpstreamError{
+				StatusCode:   http.StatusNotFound,
+				Message:      fmt.Sprintf("upstream endpoint not found for %s (HTTP 404)", label),
+				notFoundPath: finalPath,
+			}
 		case http.StatusServiceUnavailable:
 			delay, canRetry, ra := parseRetryAfterStrictly(resp.Header.Values("Retry-After"), c.nowFunc(), c.retryDelay)
 			if attempt == 0 && canRetry {
@@ -661,8 +671,10 @@ func (c *Client) request(ctx context.Context, hc *http.Client, method, path stri
 // decodeStrictJSON validates the response bytes with a single-pass streaming validator
 // (duplicate keys, unpaired surrogates, depth/token/key caps) and decodes into dst.
 func decodeStrictJSON(raw []byte, dst any) error {
-	text := DecodeResponseText(raw)
-	data := []byte(text)
+	if isMixedEncoding(raw) {
+		return errors.New("response text is neither valid UTF-8 nor ISO-8859-1")
+	}
+	data := []byte(DecodeResponseText(raw))
 	if err := jsonstrict.Validate(data, jsonstrict.UpstreamLimits()); err != nil {
 		return err
 	}

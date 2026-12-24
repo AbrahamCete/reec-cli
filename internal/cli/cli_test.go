@@ -31,20 +31,36 @@ func jsonBytes(t *testing.T, v any) []byte {
 func minimalStudyFixtures(t *testing.T) map[string][]byte {
 	t.Helper()
 	ident := make([]any, 52)
+	ident[0] = 28244
 	ident[3] = "2023-508832-68-00"
+	ident[4] = "reec.dicc.reclut.finalizado"
+	ident[14] = int64(1761519600000)
+	ident[21] = int64(1785313897000)
+	ident[26] = int64(1772751600000)
+	ident[27] = "Sponsor decision"
 	ident[5] = "CLI Study Title"
 	ident[39] = 4242
 	info := make([]any, 30)
+	info[0] = 28244
 	info[1] = "CLI Study Title"
 	sponsor := make([]any, 12)
+	sponsor[0] = 28244
 	sponsor[1] = "Sponsor SA"
+	drugs := [][]any{
+		{28244, 1, "Drug A", "Drug A", nil, nil, nil, nil, nil, 612, 1, 0, "ORAL", "Not indicated", "No Indicado", "TABLET"},
+		{28244, nil, "Drug B", "Drug B", nil, nil, nil, nil, nil, 598, 2, 0, nil, "Cápsula dura", "Capsule; hard", nil},
+	}
+	site := func(state string, activated, closed any) []any {
+		return []any{28244, "Hospital " + state, "", "Murcia", "", "MURCIA", "", state, nil, "0", 1, "", "", activated, 1, 0, 0, closed, nil, nil}
+	}
+	sites := [][]any{site("0", nil, nil), site("1", int64(1669935600000), nil), site("2", int64(1669935600000), int64(1559685600000))}
 	return map[string][]byte{
 		"getDetailIdentifiacionByIdEstudio": jsonBytes(t, ident),
 		"getDetailInformacionByIdEstudio":   jsonBytes(t, info),
 		"getDetailOrganismoByIdEstudio":     jsonBytes(t, sponsor),
-		"getDetailMedicamentosIdEstudio":    []byte(`[]`),
+		"getDetailMedicamentosIdEstudio":    jsonBytes(t, drugs),
 		"getDetailFasesByIdEstudio":         []byte("reec.fase.uno"),
-		"getDetailCentroByIdEstudio":        []byte(`[]`),
+		"getDetailCentroByIdEstudio":        jsonBytes(t, sites),
 		"getDetailCeimByIdEstudio":          []byte(`[]`),
 	}
 }
@@ -59,12 +75,17 @@ func newCLIMockServer(t *testing.T) *httptest.Server {
 
 		case r.Method == http.MethodGet && r.URL.Path == "/reec/arise/search":
 			q := r.URL.Query().Get("q")
-			if r.URL.Query().Get("correct_query") != "false" {
+			executed := q
+			switch r.URL.Query().Get("correct_query") {
+			case "false":
+			case "true":
+				executed = "corrected " + q
+			default:
 				t.Errorf("correct_query = %q", r.URL.Query().Get("correct_query"))
 			}
 			payload := map[string]any{
 				"processing_time_seconds": 0.42,
-				"query":                   q,
+				"query":                   executed,
 				"total_results":           3,
 				"trials": []map[string]any{
 					{"euct": "2014-000001-01", "id": 1, "title": "Melanoma trial one", "indication": "Indication one", "relevance": "alta", "rank": 1},
@@ -295,7 +316,18 @@ func TestCLIStudyAndFilters(t *testing.T) {
 		if code != 0 || errOut != "" {
 			t.Fatalf("code=%d stderr=%q", code, errOut)
 		}
-		for _, want := range []string{"Study 2023-508832-68-00 (REec ID 4242)", "CLI Study Title", "Sponsor: Sponsor SA", "Phases: reec.fase.uno", "Drugs (0):", "Sites (0):", "Source: AEMPS"} {
+		for _, want := range []string{"Study 2023-508832-68-00 (REec ID 4242)", "CLI Study Title", "Sponsor: Sponsor SA", "Phases: Phase I\n",
+			"Recruitment status: Finished\n",
+			"Last updated in REec: 2026-07-29T10:31:37+02:00",
+			"- Authorized: 2025-10-27\n",
+			"- Premature end in Spain: 2026-03-06 (Sponsor decision)",
+			"Drug A [experimental] route=ORAL form=TABLET",
+			"Drug B [role not reported] form=Cápsula dura",
+			"Hospital 0 — Murcia, MURCIA [inactive]",
+			"Hospital 1 — Murcia, MURCIA [active since 2022-12-02]",
+			"Hospital 2 — Murcia, MURCIA [closed since 2019-06-05]",
+			"Source: AEMPS",
+		} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("human study output missing %q:\n%s", want, out)
 			}
@@ -341,7 +373,7 @@ func TestCLIStudyAndFilters(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &res); err != nil {
 			t.Fatalf("invalid JSON: %v\n%s", err, out)
 		}
-		if res.Counts.CCAA != 12 || res.Counts.Hospitals != 2 || len(res.Hospitals) != 2 || res.Hospitals[0].Code != "280796" {
+		if res.Counts.CCAA == nil || *res.Counts.CCAA != 12 || len(res.Hospitals) != 2 || res.Hospitals[0].Code != "280796" {
 			t.Fatalf("unexpected filters: %+v", res.Counts)
 		}
 
@@ -349,12 +381,79 @@ func TestCLIStudyAndFilters(t *testing.T) {
 		if code != 0 || errOut != "" {
 			t.Fatalf("code=%d stderr=%q", code, errOut)
 		}
-		for _, want := range []string{"CCAA=12", "showing first 10 of 12", "Source: AEMPS", "Note: Using local loopback override (REEC_BASE_URL)."} {
+		for _, want := range []string{"(CCAA) (12):", "showing first 10 of 12", "Source: AEMPS", "Note: Using local loopback override (REEC_BASE_URL)."} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("human filters output missing %q:\n%s", want, out)
 			}
 		}
 	})
+}
+
+func TestCLISearchCorrectQueryFlag(t *testing.T) {
+	srv := newCLIMockServer(t)
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{"default", []string{"search", "melanoma"}, false},
+		{"opt-in", []string{"search", "--correct-query", "melanoma"}, true},
+		{"explicit false", []string{"search", "--correct-query=false", "melanoma"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, out, errOut := runCLI(t, srv.URL, tc.args...)
+			var res map[string]any
+			if err := json.Unmarshal([]byte(out), &res); code != 0 || err != nil {
+				t.Fatalf("code=%d err=%v stderr=%q", code, err, errOut)
+			}
+			if res["query"] != "melanoma" || res["correct_query"] != tc.want || res["query_corrected"] != tc.want {
+				t.Fatalf("query=%v correct_query=%v query_corrected=%v", res["query"], res["correct_query"], res["query_corrected"])
+			}
+		})
+	}
+	_, out, _ := runCLI(t, srv.URL, "search", "--human", "--correct-query", "melanoma")
+	if !strings.Contains(out, `Query corrected upstream: searched "corrected melanoma" instead`) {
+		t.Fatalf("human output hides the correction:\n%s", out)
+	}
+	for _, args := range [][]string{{"--correct-query=maybe"}, {"--correct-query", "--correct-query"}} {
+		if code, _, _ := runCLI(t, srv.URL, append(append([]string{"search"}, args...), "melanoma")...); code != ExitValidation {
+			t.Errorf("args %v exit = %d, want %d", args, code, ExitValidation)
+		}
+	}
+	if _, out, _ := runCLI(t, srv.URL, "help", "search"); !strings.Contains(out, "--correct-query") || !strings.Contains(out, "cáncer de mama") {
+		t.Errorf("help does not document query correction:\n%s", out)
+	}
+}
+
+func TestCLIFiltersCatalogFlag(t *testing.T) {
+	srv := newCLIMockServer(t)
+	defer srv.Close()
+
+	code, out, errOut := runCLI(t, srv.URL, "filters", "--catalog", "ccaa")
+	if code != 0 || strings.Contains(out, "hospitales") || !strings.Contains(out, `"catalog": "ccaa"`) {
+		t.Fatalf("code=%d stderr=%q out=%s", code, errOut, out)
+	}
+	code, out, _ = runCLI(t, srv.URL, "filters", "--human", "--catalog=ccaa")
+	if code != 0 || !strings.Contains(out, "(CCAA) (12):") || strings.Contains(out, "Hospitals") {
+		t.Fatalf("human: code=%d out=%s", code, out)
+	}
+	if code, _, _ = runCLI(t, srv.URL, "filters", "--catalog", "bogus"); code != ExitValidation {
+		t.Fatalf("unknown catalog exit = %d", code)
+	}
+}
+
+func TestCLIMissingDates(t *testing.T) {
+	var buf bytes.Buffer
+	if err := renderStudyHuman(context.Background(), &buf, &reec.StudyResult{Warnings: []string{"drift"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Last updated in REec: not reported", "- none reported", "Warning: drift"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("missing %q:\n%s", want, buf.String())
+		}
+	}
 }
 
 func TestCLICommandsHelpVersionAndErrors(t *testing.T) {

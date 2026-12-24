@@ -14,11 +14,12 @@ ensayos clínicos y no debe usarse para consultar medicamentos comerciales.
 ## Órdenes
 
 - `reec count` — recuento total de ensayos clínicos registrados en REec.
-- `reec search <consulta> [--limit N] [--offset N]` — búsqueda ARISE con paginación local
-  determinista; informa de `total_results`, `returned` y `has_more` exactos.
+- `reec search <consulta> [--limit N] [--offset N] [--correct-query]` — búsqueda ARISE con paginación
+  local. Busca el texto literal, con sus tildes: «cáncer de mama» da 8 ensayos y «breast cancer», 831.
+  `--correct-query` permite a REec corregirlo o traducirlo e informa de `query_corrected`.
 - `reec study <euct>` — detalle completo de un estudio (identificación, información, promotor,
-  medicamentos, fases, centros y comités de ética) por identificador EUCT/EudraCT.
-- `reec filters` — catálogos oficiales de CCAA, áreas terapéuticas, códigos ATC y hospitales.
+  medicamentos, fases, centros y comités de ética), con fechas civiles de Madrid y estado por centro.
+- `reec filters [--catalog NOMBRE]` — catálogos de CCAA, áreas terapéuticas, ATC y hospitales.
 - `reec version`, `reec help [orden]` — versión y ayuda.
 - `reec mcp` — servidor MCP JSON-RPC 2.0 de solo lectura por stdin/stdout.
 ## Servidor MCP
@@ -38,7 +39,7 @@ salida de 8 MiB, cola de entrada de 1 MiB y cierre ordenado sin pánicos.
   respuesta incluye el objeto `source`, y `--human` añade un pie `Source:`.
 - **Codificación**: `/reec/arise/search` se anuncia como `text/plain;charset=ISO-8859-1`; el cliente
   usa UTF-8 cuando los bytes son válidos (las respuestas reales son JSON ASCII con escapes `\u`) y
-  aplica un decodificador ISO-8859-1 sin dependencias si aparecen bytes Latin-1.
+  aplica un decodificador ISO-8859-1, con aviso, si aparecen bytes Latin-1.
 - **Sesión efímera**: `study` crea un tarro de cookies en memoria por llamada, lo limita al mismo
   origen, sigue solo la redirección permitida `/reec/estudio/<euct>` -> `/reec/public/detail.html`
   y nunca persiste ni comparte `JSESSIONID`.

@@ -296,11 +296,10 @@ func TestCountSuccessAndErrorStatusRules(t *testing.T) {
 		status      int
 		headers     map[string][]string
 		wantBlocked bool
-		wantNF      bool
 	}{
 		{name: "403 no retry", status: http.StatusForbidden, wantBlocked: true},
 		{name: "429 no retry", status: http.StatusTooManyRequests, wantBlocked: true},
-		{name: "404 not found no retry", status: http.StatusNotFound, wantNF: true},
+		{name: "404 no retry", status: http.StatusNotFound},
 		{name: "500 no retry", status: http.StatusInternalServerError},
 		{name: "502 no retry", status: http.StatusBadGateway},
 		{name: "504 no retry", status: http.StatusGatewayTimeout},
@@ -323,13 +322,6 @@ func TestCountSuccessAndErrorStatusRules(t *testing.T) {
 				t.Fatalf("expected exactly 1 upstream hit (no retry), got %d", hits.Load())
 			}
 			var ue *UpstreamError
-			var nf *NotFoundError
-			if tc.wantNF {
-				if !errors.As(err, &nf) {
-					t.Fatalf("expected NotFoundError, got %T: %v", err, err)
-				}
-				return
-			}
 			if !errors.As(err, &ue) {
 				t.Fatalf("expected UpstreamError, got %T: %v", err, err)
 			}
@@ -481,7 +473,7 @@ func TestCountNetworkTLSDecompressionBodyCapAndCancellation(t *testing.T) {
 		if err == nil || hits.Load() != 1 {
 			t.Fatalf("expected TLS error with 1 hit, got err=%v hits=%d", err, hits.Load())
 		}
-		if !strings.Contains(err.Error(), "TLS verification failed") {
+		if !strings.Contains(err.Error(), "TLS connection failed") {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})

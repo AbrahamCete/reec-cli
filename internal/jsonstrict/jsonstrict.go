@@ -1,5 +1,5 @@
 // Package jsonstrict provides single-pass streaming JSON validation with
-// duplicate-key rejection, unpaired UTF-16 surrogate rejection, root-inclusive
+// duplicate-key rejection (case-insensitive, as encoding/json matches keys), unpaired UTF-16 surrogate rejection, root-inclusive
 // depth limits, and token/member/key/number caps.
 package jsonstrict
 
@@ -11,6 +11,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -123,10 +124,11 @@ func validateValue(dec *json.Decoder, depth int, lim Limits, stats *validateStat
 				if stats.keyBytes > lim.MaxAggregateKeyBytes {
 					return errors.New("aggregate JSON key size exceeded")
 				}
-				if _, dup := seen[key]; dup {
+				folded := foldKey(key)
+				if _, dup := seen[folded]; dup {
 					return fmt.Errorf("duplicate key %q", SanitizeKey(key))
 				}
-				seen[key] = struct{}{}
+				seen[folded] = struct{}{}
 				if len(seen) > lim.MaxObjectKeys {
 					return errors.New("JSON object key count limit exceeded")
 				}
@@ -169,6 +171,20 @@ func validateValue(dec *json.Decoder, depth int, lim Limits, stats *validateStat
 	default:
 		return nil
 	}
+}
+
+// foldKey maps keys that encoding/json would match to the same struct field to one string.
+// It uses the same Unicode simple folding, so "EUCT" and "euct" count as duplicates.
+func foldKey(key string) string {
+	return strings.Map(func(r rune) rune {
+		for {
+			next := unicode.SimpleFold(r)
+			if next <= r {
+				return next
+			}
+			r = next
+		}
+	}, key)
 }
 
 // SanitizeKey returns a printable bounded prefix of a duplicate key.

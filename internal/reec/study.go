@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -30,7 +31,8 @@ func (c *Client) GetStudy(ctx context.Context, rawEUCT string) (*StudyResult, er
 
 	boot, err := c.request(ctx, hc, http.MethodGet, studyPath, nil, "", "text/html", "study bootstrap")
 	if err != nil {
-		if errors.Is(err, errStudyNotFoundRedirect) {
+		var ue *UpstreamError
+		if errors.Is(err, errStudyNotFoundRedirect) || (errors.As(err, &ue) && ue.notFoundPath == studyPath) {
 			return nil, &NotFoundError{Message: fmt.Sprintf("study %s not found in REec", euct)}
 		}
 		return nil, err
@@ -84,22 +86,37 @@ func (c *Client) GetStudy(ctx context.Context, rawEUCT string) (*StudyResult, er
 		return nil, err
 	}
 
-	ident, studyID, err := parseStudyIdentification(identRaw)
+	check := &sectionChecker{}
+	for _, section := range []struct {
+		label string
+		raw   []byte
+	}{
+		{"study identification", identRaw},
+		{"study information", infoRaw},
+		{"study sponsor", orgRaw},
+		{"study drugs", medRaw},
+		{"study sites", centrosRaw},
+		{"study ethics committees", ceimRaw},
+	} {
+		check.warnings = append(check.warnings, encodingWarnings(section.label, section.raw)...)
+	}
+
+	ident, studyID, err := parseStudyIdentification(identRaw, check)
 	if err != nil {
 		return nil, err
 	}
-	if ident.EUCT != "" && !strings.EqualFold(ident.EUCT, euct) {
+	if !strings.EqualFold(ident.EUCT, euct) {
 		return nil, &UpstreamError{Message: fmt.Sprintf("study response identifier mismatch for requested EUCT %s", euct)}
 	}
-	info, err := parseStudyInformation(infoRaw)
+	info, err := parseStudyInformation(infoRaw, check)
 	if err != nil {
 		return nil, err
 	}
-	sponsor, err := parseStudySponsor(orgRaw)
+	sponsor, err := parseStudySponsor(orgRaw, check)
 	if err != nil {
 		return nil, err
 	}
-	drugs, err := parseStudyDrugs(medRaw)
+	drugs, err := parseStudyDrugs(medRaw, check)
 	if err != nil {
 		return nil, err
 	}
@@ -107,11 +124,11 @@ func (c *Client) GetStudy(ctx context.Context, rawEUCT string) (*StudyResult, er
 	if err != nil {
 		return nil, err
 	}
-	sites, err := parseStudySites(centrosRaw)
+	sites, err := parseStudySites(centrosRaw, check)
 	if err != nil {
 		return nil, err
 	}
-	committees, err := parseStudyEthicsCommittees(ceimRaw)
+	committees, err := parseStudyEthicsCommittees(ceimRaw, check)
 	if err != nil {
 		return nil, err
 	}
@@ -129,7 +146,54 @@ func (c *Client) GetStudy(ctx context.Context, rawEUCT string) (*StudyResult, er
 		Source:           DefaultSource(),
 		RetrievedAt:      c.nowRFC3339(),
 		LoopbackOverride: c.loopbackOnly,
+		Warnings:         check.warnings,
 	}, nil
+}
+
+// Exact widths of the positional rows returned by the REec detail endpoints.
+const (
+	identificationWidth = 52
+	informationWidth    = 30
+	sponsorWidth        = 12
+	drugWidth           = 16
+	siteWidth           = 20
+	committeeWidth      = 10
+)
+
+// sectionChecker verifies that every detail row has the expected width and belongs to the
+// study named by the identification section. The seven sections are otherwise tied together
+// only by server-side session state.
+type sectionChecker struct {
+	studyID  int64
+	drifted  map[string]bool
+	warnings []string
+}
+
+// checkWidth rejects short rows and records one warning per section for appended fields:
+// known positions stay readable, but the caller must learn that the schema moved.
+func (s *sectionChecker) checkWidth(arr rawArray, label string, want int) error {
+	if len(arr) < want {
+		return &UpstreamError{Message: fmt.Sprintf("%s row has %d fields (expected %d)", label, len(arr), want)}
+	}
+	if len(arr) > want && !s.drifted[label] {
+		if s.drifted == nil {
+			s.drifted = make(map[string]bool)
+		}
+		s.drifted[label] = true
+		s.warnings = append(s.warnings, fmt.Sprintf("%s row has more fields than expected (%d, expected %d); the upstream schema may have changed", label, len(arr), want))
+	}
+	return nil
+}
+
+func (s *sectionChecker) checkRow(arr rawArray, label string, want int) error {
+	if err := s.checkWidth(arr, label, want); err != nil {
+		return err
+	}
+	id, err := arr.optInt(0)
+	if err != nil || id == nil || *id != s.studyID {
+		return &UpstreamError{Message: fmt.Sprintf("%s response does not belong to the requested study", label)}
+	}
+	return nil
 }
 
 func (c *Client) newStudyHTTPClient(studyPath string) (*http.Client, error) {
@@ -161,7 +225,7 @@ func decodeFlatArrayResponse(raw []byte, label string) (rawArray, error) {
 	return arr, nil
 }
 
-func parseStudyIdentification(raw []byte) (StudyIdentification, *int64, error) {
+func parseStudyIdentification(raw []byte, check *sectionChecker) (StudyIdentification, *int64, error) {
 	var out StudyIdentification
 	arr, err := decodeFlatArrayResponse(raw, "study identification")
 	if err != nil {
@@ -170,12 +234,16 @@ func parseStudyIdentification(raw []byte) (StudyIdentification, *int64, error) {
 	if len(arr) == 0 {
 		return out, nil, &UpstreamError{Message: "study identification response was empty"}
 	}
-	if len(arr) < 52 {
-		return out, nil, &UpstreamError{Message: fmt.Sprintf("study identification row has %d fields (expected 52)", len(arr))}
+	if err := check.checkWidth(arr, "study identification", identificationWidth); err != nil {
+		return out, nil, err
 	}
 	if out.RowID, err = arr.optInt(0); err != nil {
 		return out, nil, identFieldErr("row_id", err)
 	}
+	if out.RowID == nil {
+		return out, nil, &UpstreamError{Message: "study identification response has no study id"}
+	}
+	check.studyID = *out.RowID
 	if out.REecCode, err = arr.optStr(1); err != nil {
 		return out, nil, identFieldErr("reec_code", err)
 	}
@@ -250,22 +318,22 @@ func parseStudyIdentification(raw []byte) (StudyIdentification, *int64, error) {
 	}
 
 	d := &out.Dates
-	if d.AuthorizedAt, err = arr.msDate(14); err != nil {
+	if d.AuthorizedAt, err = arr.civilDate(14); err != nil {
 		return out, nil, identFieldErr("dates.authorized_at", err)
 	}
-	if d.StartAt, err = arr.msDate(18); err != nil {
+	if d.StartAt, err = arr.civilDate(18); err != nil {
 		return out, nil, identFieldErr("dates.start_at", err)
 	}
-	if d.FirstPatientAt, err = arr.msDate(36); err != nil {
+	if d.FirstPatientAt, err = arr.civilDate(36); err != nil {
 		return out, nil, identFieldErr("dates.first_patient_at", err)
 	}
-	if d.RecruitmentEndAt, err = arr.msDate(37); err != nil {
+	if d.RecruitmentEndAt, err = arr.civilDate(37); err != nil {
 		return out, nil, identFieldErr("dates.recruitment_end_at", err)
 	}
-	if d.UpdatedAt, err = arr.msDate(21); err != nil {
+	if d.UpdatedAt, err = arr.instant(21); err != nil {
 		return out, nil, identFieldErr("dates.updated_at", err)
 	}
-	if d.InterruptedAt, err = arr.msDate(22); err != nil {
+	if d.InterruptedAt, err = arr.civilDate(22); err != nil {
 		return out, nil, identFieldErr("dates.interrupted_at", err)
 	}
 	if d.InterruptionReasonSpanish, err = arr.optStr(23); err != nil {
@@ -274,7 +342,7 @@ func parseStudyIdentification(raw []byte) (StudyIdentification, *int64, error) {
 	if d.InterruptionReasonEnglish, err = arr.optStr(24); err != nil {
 		return out, nil, identFieldErr("dates.interruption_reason_en", err)
 	}
-	if d.RestartedAt, err = arr.msDate(25); err != nil {
+	if d.RestartedAt, err = arr.civilDate(25); err != nil {
 		return out, nil, identFieldErr("dates.restarted_at", err)
 	}
 	if d.RestartReasonSpanish, err = arr.optStr(32); err != nil {
@@ -283,7 +351,7 @@ func parseStudyIdentification(raw []byte) (StudyIdentification, *int64, error) {
 	if d.RestartReasonEnglish, err = arr.optStr(33); err != nil {
 		return out, nil, identFieldErr("dates.restart_reason_en", err)
 	}
-	if d.PrematureEndSpainAt, err = arr.msDate(26); err != nil {
+	if d.PrematureEndSpainAt, err = arr.civilDate(26); err != nil {
 		return out, nil, identFieldErr("dates.premature_end_spain_at", err)
 	}
 	if d.PrematureEndSpainReasonES, err = arr.optStr(27); err != nil {
@@ -292,7 +360,7 @@ func parseStudyIdentification(raw []byte) (StudyIdentification, *int64, error) {
 	if d.PrematureEndSpainReasonEN, err = arr.optStr(28); err != nil {
 		return out, nil, identFieldErr("dates.premature_end_spain_reason_en", err)
 	}
-	if d.PrematureEndGlobalAt, err = arr.msDate(29); err != nil {
+	if d.PrematureEndGlobalAt, err = arr.civilDate(29); err != nil {
 		return out, nil, identFieldErr("dates.premature_end_global_at", err)
 	}
 	if d.PrematureEndGlobalReasonES, err = arr.optStr(30); err != nil {
@@ -301,10 +369,10 @@ func parseStudyIdentification(raw []byte) (StudyIdentification, *int64, error) {
 	if d.PrematureEndGlobalReasonEN, err = arr.optStr(31); err != nil {
 		return out, nil, identFieldErr("dates.premature_end_global_reason_en", err)
 	}
-	if d.EndSpainAt, err = arr.msDate(19); err != nil {
+	if d.EndSpainAt, err = arr.civilDate(19); err != nil {
 		return out, nil, identFieldErr("dates.end_spain_at", err)
 	}
-	if d.EndGlobalAt, err = arr.msDate(20); err != nil {
+	if d.EndGlobalAt, err = arr.civilDate(20); err != nil {
 		return out, nil, identFieldErr("dates.end_global_at", err)
 	}
 
@@ -319,14 +387,14 @@ func identFieldErr(field string, err error) error {
 	return &UpstreamError{Message: fmt.Sprintf("study identification field %s: %s", field, RedactSensitive(err.Error()))}
 }
 
-func parseStudyInformation(raw []byte) (StudyInformation, error) {
+func parseStudyInformation(raw []byte, check *sectionChecker) (StudyInformation, error) {
 	var out StudyInformation
 	arr, err := decodeFlatArrayResponse(raw, "study information")
 	if err != nil {
 		return out, err
 	}
-	if len(arr) < 30 {
-		return out, &UpstreamError{Message: fmt.Sprintf("study information row has %d fields (expected 30)", len(arr))}
+	if err := check.checkRow(arr, "study information", informationWidth); err != nil {
+		return out, err
 	}
 	type strField struct {
 		idx int
@@ -371,7 +439,7 @@ func parseStudyInformation(raw []byte) (StudyInformation, error) {
 	return out, nil
 }
 
-func parseStudySponsor(raw []byte) (StudySponsor, error) {
+func parseStudySponsor(raw []byte, check *sectionChecker) (StudySponsor, error) {
 	var out StudySponsor
 	arr, err := decodeFlatArrayResponse(raw, "study sponsor")
 	if err != nil {
@@ -380,8 +448,8 @@ func parseStudySponsor(raw []byte) (StudySponsor, error) {
 	if len(arr) == 0 {
 		return out, nil
 	}
-	if len(arr) < 12 {
-		return out, &UpstreamError{Message: fmt.Sprintf("study sponsor row has %d fields (expected 12)", len(arr))}
+	if err := check.checkRow(arr, "study sponsor", sponsorWidth); err != nil {
+		return out, err
 	}
 	if out.StudyID, err = arr.optInt(0); err != nil {
 		return out, sponsorErr(err)
@@ -426,7 +494,7 @@ func sponsorErr(err error) error {
 	return &UpstreamError{Message: "study sponsor field: " + RedactSensitive(err.Error())}
 }
 
-func parseStudyDrugs(raw []byte) ([]StudyDrug, error) {
+func parseStudyDrugs(raw []byte, check *sectionChecker) ([]StudyDrug, error) {
 	const label = "study drugs"
 	rows, err := decodeRowsResponse(raw, label)
 	if err != nil {
@@ -434,8 +502,8 @@ func parseStudyDrugs(raw []byte) ([]StudyDrug, error) {
 	}
 	out := make([]StudyDrug, 0, len(rows))
 	for i, arr := range rows {
-		if len(arr) < 16 {
-			return nil, &UpstreamError{Message: fmt.Sprintf("%s row %d has %d fields (expected 16)", label, i, len(arr))}
+		if err := check.checkRow(arr, label, drugWidth); err != nil {
+			return nil, err
 		}
 		var d StudyDrug
 		if d.StudyID, err = arr.optInt(0); err != nil {
@@ -444,7 +512,10 @@ func parseStudyDrugs(raw []byte) ([]StudyDrug, error) {
 		if d.RoleCode, err = arr.optInt(1); err != nil {
 			return nil, drugRowErr(i, err)
 		}
-		d.Experimental = d.RoleCode != nil && *d.RoleCode == 1
+		if d.RoleCode != nil && (*d.RoleCode == 0 || *d.RoleCode == 1) {
+			experimental := *d.RoleCode == 1
+			d.Experimental = &experimental
+		}
 		nameES, err := arr.str(2)
 		if err != nil {
 			return nil, drugRowErr(i, err)
@@ -477,20 +548,40 @@ func parseStudyDrugs(raw []byte) ([]StudyDrug, error) {
 		if d.Orphan, err = arr.optFlag(11); err != nil {
 			return nil, drugRowErr(i, err)
 		}
-		if d.FormSpanish, err = arr.optStr(13); err != nil {
-			return nil, drugRowErr(i, err)
-		}
-		if d.FormEnglish, err = arr.optStr(14); err != nil {
-			return nil, drugRowErr(i, err)
+		// CTIS records carry route and form as free text at 12 and 15, with placeholders in
+		// the dictionary form fields at 13 and 14; older records use only the dictionary.
+		for _, field := range []struct {
+			idx int
+			dst **string
+		}{{12, &d.Route}, {13, &d.FormSpanish}, {14, &d.FormEnglish}, {15, &d.Form}} {
+			value, err := arr.optStr(field.idx)
+			if err != nil {
+				return nil, drugRowErr(i, err)
+			}
+			*field.dst = dropPlaceholder(value)
 		}
 		out = append(out, d)
 	}
 	return out, nil
 }
 
+// dropPlaceholder maps the upstream "no value" markers to nil.
+func dropPlaceholder(s *string) *string {
+	if s == nil {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(*s)) {
+	case "", "-", "not indicated", "no indicado":
+		return nil
+	}
+	return s
+}
+
 func drugRowErr(index int, err error) error {
 	return &UpstreamError{Message: fmt.Sprintf("study drugs row %d field: %s", index, RedactSensitive(err.Error()))}
 }
+
+var rePhaseKey = regexp.MustCompile(`^reec\.fase\.[a-z0-9_]+$`)
 
 func parseStudyPhases(raw []byte) ([]string, error) {
 	text := strings.TrimSpace(DecodeResponseText(raw))
@@ -500,14 +591,34 @@ func parseStudyPhases(raw []byte) ([]string, error) {
 	}
 	for _, part := range strings.Split(text, ",") {
 		part = strings.TrimSpace(part)
-		if part != "" {
-			out = append(out, part)
+		if part == "" {
+			continue
 		}
+		if !rePhaseKey.MatchString(part) {
+			return nil, &UpstreamError{Message: "study phases response contained an unexpected value"}
+		}
+		out = append(out, part)
 	}
 	return out, nil
 }
 
-func parseStudySites(raw []byte) ([]StudySite, error) {
+// siteStatus maps the REec site state code. An authorized site is inactive until it starts
+// recruiting, so an unknown code must fail rather than be presented as any of these.
+func siteStatus(code *int64) (string, error) {
+	if code != nil {
+		switch *code {
+		case 0:
+			return SiteInactive, nil
+		case 1:
+			return SiteActive, nil
+		case 2:
+			return SiteClosed, nil
+		}
+	}
+	return "", errors.New("unknown site state code")
+}
+
+func parseStudySites(raw []byte, check *sectionChecker) ([]StudySite, error) {
 	const label = "study sites"
 	rows, err := decodeRowsResponse(raw, label)
 	if err != nil {
@@ -515,8 +626,8 @@ func parseStudySites(raw []byte) ([]StudySite, error) {
 	}
 	out := make([]StudySite, 0, len(rows))
 	for i, arr := range rows {
-		if len(arr) < 20 {
-			return nil, &UpstreamError{Message: fmt.Sprintf("%s row %d has %d fields (expected 20)", label, i, len(arr))}
+		if err := check.checkRow(arr, label, siteWidth); err != nil {
+			return nil, err
 		}
 		var s StudySite
 		if s.StudyID, err = arr.optInt(0); err != nil {
@@ -543,6 +654,9 @@ func parseStudySites(raw []byte) ([]StudySite, error) {
 		if s.StatusCode, err = arr.optFlexInt(7); err != nil {
 			return nil, siteRowErr(i, err)
 		}
+		if s.Status, err = siteStatus(s.StatusCode); err != nil {
+			return nil, siteRowErr(i, err)
+		}
 		if s.OrganisationID, err = arr.optStr(8); err != nil {
 			return nil, siteRowErr(i, err)
 		}
@@ -555,19 +669,19 @@ func parseStudySites(raw []byte) ([]StudySite, error) {
 		if s.PrincipalInvestigator, err = arr.str(12); err != nil {
 			return nil, siteRowErr(i, err)
 		}
-		if s.ActivatedAt, err = arr.msDate(13); err != nil {
+		if s.ActivatedAt, err = arr.civilDate(13); err != nil {
 			return nil, siteRowErr(i, err)
 		}
-		if s.Active, err = arr.optFlag(14); err != nil {
+		if s.Listed, err = arr.optFlag(14); err != nil {
 			return nil, siteRowErr(i, err)
 		}
-		if s.ClosedAt, err = arr.msDate(17); err != nil {
+		if s.ClosedAt, err = arr.civilDate(17); err != nil {
 			return nil, siteRowErr(i, err)
 		}
-		if s.DeletedAt, err = arr.msDate(18); err != nil {
+		if s.DeletedAt, err = arr.civilDate(18); err != nil {
 			return nil, siteRowErr(i, err)
 		}
-		if s.DeactivatedAt, err = arr.msDate(19); err != nil {
+		if s.DeactivatedAt, err = arr.civilDate(19); err != nil {
 			return nil, siteRowErr(i, err)
 		}
 		out = append(out, s)
@@ -579,8 +693,12 @@ func siteRowErr(index int, err error) error {
 	return &UpstreamError{Message: fmt.Sprintf("study sites row %d field: %s", index, RedactSensitive(err.Error()))}
 }
 
-func parseStudyEthicsCommittees(raw []byte) ([]StudyEthicsCommittee, error) {
+func parseStudyEthicsCommittees(raw []byte, check *sectionChecker) ([]StudyEthicsCommittee, error) {
 	const label = "study ethics committees"
+	// REec answers HTTP 200 with a zero-length body when no committee is recorded.
+	if len(raw) == 0 {
+		return []StudyEthicsCommittee{}, nil
+	}
 	rows, err := decodeTopLevelJSONArray(raw, label)
 	if err != nil {
 		return nil, err
@@ -596,7 +714,7 @@ func parseStudyEthicsCommittees(raw []byte) ([]StudyEthicsCommittee, error) {
 			if perr != nil {
 				return nil, perr
 			}
-			committee, cerr := parseCommitteeRow(arr, i)
+			committee, cerr := parseCommitteeRow(arr, i, check)
 			if cerr != nil {
 				return nil, cerr
 			}
@@ -609,19 +727,19 @@ func parseStudyEthicsCommittees(raw []byte) ([]StudyEthicsCommittee, error) {
 	if uerr := decodeStrictJSON(raw, &flat); uerr != nil {
 		return nil, &UpstreamError{Message: fmt.Sprintf("invalid %s JSON response: %s", label, RedactSensitive(uerr.Error()))}
 	}
-	committee, cerr := parseCommitteeRow(flat, 0)
+	committee, cerr := parseCommitteeRow(flat, 0, check)
 	if cerr != nil {
 		return nil, cerr
 	}
 	return append(out, committee), nil
 }
 
-func parseCommitteeRow(arr rawArray, index int) (StudyEthicsCommittee, error) {
+func parseCommitteeRow(arr rawArray, index int, check *sectionChecker) (StudyEthicsCommittee, error) {
 	var c StudyEthicsCommittee
-	if len(arr) < 10 {
-		return c, &UpstreamError{Message: fmt.Sprintf("study ethics committees row %d has %d fields (expected 10)", index, len(arr))}
+	err := check.checkRow(arr, "study ethics committees", committeeWidth)
+	if err != nil {
+		return c, err
 	}
-	var err error
 	if c.StudyID, err = arr.optInt(0); err != nil {
 		return c, committeeRowErr(index, err)
 	}

@@ -278,9 +278,10 @@ func (a *App) runCount(ctx context.Context, args []string) int {
 
 func (a *App) runSearch(ctx context.Context, args []string) int {
 	pf, err := parseStrictFlags(args, map[string]flagSpec{
-		"limit":  {},
-		"offset": {},
-		"human":  {isBool: true},
+		"limit":         {},
+		"offset":        {},
+		"correct-query": {isBool: true},
+		"human":         {isBool: true},
 	})
 	if err != nil {
 		return WriteError(ctx, a.Stderr, EffectiveHumanFlag(args), err)
@@ -300,7 +301,11 @@ func (a *App) runSearch(ctx context.Context, args []string) int {
 	if err != nil {
 		return WriteError(ctx, a.Stderr, human, err)
 	}
-	res, err := a.Client.Search(ctx, pf.positional[0], limit, offset)
+	res, err := a.Client.SearchWithOptions(ctx, pf.positional[0], reec.SearchOptions{
+		Limit:        limit,
+		Offset:       offset,
+		CorrectQuery: pf.boolValues["correct-query"],
+	})
 	if err != nil {
 		return WriteError(ctx, a.Stderr, human, err)
 	}
@@ -352,7 +357,8 @@ func (a *App) runStudy(ctx context.Context, args []string) int {
 
 func (a *App) runFilters(ctx context.Context, args []string) int {
 	pf, err := parseStrictFlags(args, map[string]flagSpec{
-		"human": {isBool: true},
+		"catalog": {},
+		"human":   {isBool: true},
 	})
 	if err != nil {
 		return WriteError(ctx, a.Stderr, EffectiveHumanFlag(args), err)
@@ -368,7 +374,7 @@ func (a *App) runFilters(ctx context.Context, args []string) int {
 	if len(pf.positional) > 0 {
 		return WriteError(ctx, a.Stderr, human, &reec.ValidationError{Message: "filters accepts no positional arguments"})
 	}
-	res, err := a.Client.Filters(ctx)
+	res, err := a.Client.FilterCatalog(ctx, pf.values["catalog"])
 	if err != nil {
 		return WriteError(ctx, a.Stderr, human, err)
 	}
@@ -416,9 +422,10 @@ Usage:
 
 Commands:
   count              Count clinical trials registered in REec
-  search <query>     Search ARISE clinical trials with local pagination (--limit, --offset)
+  search <query>     Search ARISE clinical trials with local pagination (--limit, --offset,
+                     --correct-query)
   study <euct>       Fetch full details for one study by EUCT / EudraCT identifier
-  filters            List official REec filter catalogs (CCAA, therapeutic areas, ATC, hospitals)
+  filters            List official REec filter catalogs, all or one with --catalog
   mcp                Run the hardened read-only MCP server over stdio
   version            Print version information (JSON by default, --human for text)
   help [command]     Show help for a command
@@ -448,14 +455,22 @@ Flags:
   --human                     Format output as sanitized human-readable text
 `, true
 	case "search":
-		return `Usage: reec search [--limit N] [--offset N] [--human] [--] <query>
+		return `Usage: reec search [--limit N] [--offset N] [--correct-query] [--human] [--] <query>
 
 Search REec clinical trials through the ARISE full-text endpoint and paginate
 the returned results locally. Reports total_results, returned, and has_more.
 
+By default the query is searched exactly as written, including accents, spelling,
+and language. English terms usually match far more trials; a Spanish phrase can
+miss nearly all of them: "cáncer de mama" returns about 8 trials and
+"breast cancer" about 830. With --correct-query, REec may repair or translate the
+query first (slower); the output then reports correct_query, query_corrected, and
+executed_query.
+
 Flags:
   --limit <N>                 Results per page (1..200, default 25)
   --offset <N>                Pagination offset (default 0)
+  --correct-query             Let REec repair or translate the query (default false)
   --human                     Format output as sanitized human-readable text
 `, true
 	case "study":
@@ -464,16 +479,21 @@ Flags:
 Fetch full details for one study by EUCT / EudraCT identifier
 (for example, 2023-508832-68-00). Uses an ephemeral per-call session cookie.
 
+Dates are Europe/Madrid calendar dates (YYYY-MM-DD). Each site has a status:
+inactive (authorized, recruitment not started), active, or closed.
+
 Flags:
   --human                     Format output as sanitized human-readable text
 `, true
 	case "filters":
-		return `Usage: reec filters [--human]
+		return `Usage: reec filters [--catalog NAME] [--human]
 
 List the official REec filter catalogs: CCAA, therapeutic areas, ATC codes,
-and hospitals.
+and hospitals (about 15,000 entries).
 
 Flags:
+  --catalog <name>            Fetch one catalog only: ccaa, areas_terapeuticas,
+                              codigos_atc, or hospitales (default: all four)
   --human                     Format output as sanitized human-readable text
 `, true
 	case "mcp":

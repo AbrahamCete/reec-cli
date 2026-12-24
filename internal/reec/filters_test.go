@@ -2,6 +2,7 @@ package reec
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -48,7 +49,7 @@ func TestFiltersFetchAllCatalogs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Filters: %v", err)
 	}
-	if res.Counts.CCAA != 2 || res.Counts.TherapeuticAreas != 1 || res.Counts.ATCCodes != 1 || res.Counts.Hospitals != 1 {
+	if got := string(mustJSON(t, res.Counts)); got != `{"ccaa":2,"areas_terapeuticas":1,"codigos_atc":1,"hospitales":1}` {
 		t.Fatalf("unexpected counts: %+v", res.Counts)
 	}
 	if res.CCAA[0].ID != "1" || res.CCAA[0].Name != "ANDALUCIA" || res.CCAA[1].Name != "CATALUÑA" {
@@ -139,7 +140,68 @@ func TestFiltersMalformedRowsAndEmptyCatalogs(t *testing.T) {
 	if res.CCAA == nil || res.TherapeuticAreas == nil || res.ATCCodes == nil || res.Hospitals == nil {
 		t.Fatalf("empty catalogs must be non-nil empty slices: %+v", res)
 	}
-	if res.Counts != (FilterCounts{}) {
+	if got := string(mustJSON(t, res.Counts)); got != `{"ccaa":0,"areas_terapeuticas":0,"codigos_atc":0,"hospitales":0}` {
 		t.Fatalf("expected zero counts, got %+v", res.Counts)
+	}
+}
+
+func TestFilterCatalogFetchesOnlyTheNamedOne(t *testing.T) {
+	bodies := map[string]string{
+		"/reec/buscador/getCCAA":              `[[1,"ANDALUCIA"]]`,
+		"/reec/buscador/getAreasTerapeuticas": `[["a","Area"]]`,
+		"/reec/buscador/getCodigosATC":        `[]`,
+		"/reec/buscador/getHospitales":        `[["h","Hospital",1,"appended"]]`,
+	}
+	var mu sync.Mutex
+	var hits []string
+	srv := newHTTPServer(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits = append(hits, r.URL.Path)
+		mu.Unlock()
+		_, _ = io.WriteString(w, bodies[r.URL.Path])
+	})
+	client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+
+	for _, tc := range []struct {
+		catalog, path, counts string
+		warnings              int
+	}{
+		{CatalogCCAA, "/reec/buscador/getCCAA", `{"ccaa":1}`, 0},
+		{CatalogTherapeuticAreas, "/reec/buscador/getAreasTerapeuticas", `{"areas_terapeuticas":1}`, 0},
+		{CatalogATCCodes, "/reec/buscador/getCodigosATC", `{"codigos_atc":0}`, 0},
+		{CatalogHospitals, "/reec/buscador/getHospitales", `{"hospitales":1}`, 1},
+	} {
+		t.Run(tc.catalog, func(t *testing.T) {
+			hits = nil
+			res, err := client.FilterCatalog(context.Background(), tc.catalog)
+			if err != nil {
+				t.Fatalf("FilterCatalog: %v", err)
+			}
+			if len(hits) != 1 || hits[0] != tc.path {
+				t.Fatalf("hits = %v, want only %s", hits, tc.path)
+			}
+			if got := string(mustJSON(t, res.Counts)); got != tc.counts {
+				t.Fatalf("counts = %s, want %s", got, tc.counts)
+			}
+			if len(res.Warnings) != tc.warnings {
+				t.Fatalf("warnings = %q, want %d", res.Warnings, tc.warnings)
+			}
+			var out map[string]any
+			if err := json.Unmarshal(mustJSON(t, res), &out); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range FilterCatalogs() {
+				if _, present := out[name]; present != (name == tc.catalog) {
+					t.Errorf("catalog %s present = %v", name, present)
+				}
+			}
+		})
+	}
+
+	hits = nil
+	_, err := client.FilterCatalog(context.Background(), "bogus")
+	var ve *ValidationError
+	if !errors.As(err, &ve) || len(hits) != 0 {
+		t.Fatalf("err = %T %v, hits = %v; want ValidationError before I/O", err, err, hits)
 	}
 }
